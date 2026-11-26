@@ -40,9 +40,7 @@ CASES = [(16, 1, 2560, 320, False, False), (16, 1, 3200, 320, True, False), (16,
 
 
 @pytest.mark.parametrize("m, ntile, K, N, res, gate", [
-    pytest.param(*c, marks=pytest.mark.xfail(strict=True, reason="role x's page: the gate's call corrupts the output "
-                                               "(the op without the gate is bit-exact; open)")
-    ) if c[-1] else pytest.param(*c) for c in CASES])
+    pytest.param(*c) for c in CASES])
 def test_dit_gated_gemm(dit_npu: VisionDevice, m: int, ntile: int, K: int, N: int, res: bool, gate: bool) -> None:
     """Within 2e-2 of the bf16 reference and cos >= 0.999; the dispatch's steady time (5 runs, median) and TFLOPS."""
     torch.manual_seed(0)

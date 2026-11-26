@@ -139,11 +139,10 @@ __attribute__((noinline)) void {{ p }}_bias_f(const bfloat16 *__restrict bias, f
   }
 }
 
-{% if gate %}
+{% if dit and gate %}
 // fp32 C := C g over nrb row blocks (the bias's walk): a pass's gate, bf16 [80], applied per output channel after the
 // MAC and before the residual add (``Gemm.gate``: a DiT's AdaLN gate, ``ops.adaln``); x * an exact bf16 g by ``mulc``
-// (two products, ~2^-16 rel.). A page's entry: the resident GEMM calls it through ext[2] (a page of its own keeps its
-// 384 B off the resident code, whose ``ln`` page is within 48 B of 16 KB).
+// (two products, ~2^-16 rel.). Resident in the DiT profile, whose conv/shift/GroupNorm diet leaves room for it.
 __attribute__((noinline)) void {{ p }}_gres(const bfloat16 *__restrict g, float *__restrict c, int nrb) {
   aie::set_rounding(aie::rounding_mode::conv_even);  // (``mulc``'s conversion)
   for (int cb = 0; cb < 10; cb++) {
@@ -381,7 +380,8 @@ __attribute__((noinline, minsize)) void {{ p }}_gemm({{ p }}_st &s, int32_t *cb,
     for (int p = 0; p < npass; p++) {
 {% if gate %}
       const bfloat16 *bp = (const bfloat16 *)(ws + {{ C_BIAS }}) + 80 * p;  // (the pass's bias, or its gate)
-      if (!ws[{{ C_GATE }}]) {{ p }}_bias_f(bp, cf, nrb);
+      // (a gated pass has no bias: its C tile starts at zero, the gate's zeros at C_ZBIAS)
+      {{ p }}_bias_f(ws[{{ C_GATE }}] ? (const bfloat16 *)(ws + {{ C_ZBIAS }}) : bp, cf, nrb);
 {% else %}
       {{ p }}_bias_f((const bfloat16 *)(ws + {{ C_BIAS }}) + 80 * p, cf, nrb);
 {% endif %}
@@ -406,9 +406,8 @@ __attribute__((noinline, minsize)) void {{ p }}_gemm({{ p }}_st &s, int32_t *cb,
         }
         {{ p }}_give_a(s, a);
       }
-{% if gate %}
-      if (ws[{{ C_GATE }}])  // (the MAC's output times the pass's gate: role x's page)
-        ((void (*)(const bfloat16 *, float *, int))(intptr_t)s.ext[2])(bp, cf, nrb);
+{% if dit and gate %}
+      if (ws[{{ C_GATE }}]) {{ p }}_gres(bp, cf, nrb);  // (the MAC's output times the pass's gate)
 {% endif %}
       int left = m * 80;  // (the residual tile's bf16 values, with the conversion to bf16)
       if (om == {{ O_ROPE }}) {  // (page r's entry: the residual objects are the tokens' cos | sin; panels out)
@@ -1560,11 +1559,6 @@ __attribute__((noinline, minsize)) void {{ p }}_ext_w({{ p }}_st &s, int32_t *cb
   {{ p }}_wattn(s, cb, ws);
 }
 
-{% if gate %}
-// (role x's first entry: a gated GEMM runs in the resident ``_gemm`` and calls the page's second, ``gres``; no command
-// kind enters this one)
-__attribute__((noinline, minsize)) void {{ p }}_ext_x({{ p }}_st &, int32_t *, int32_t *, int32_t *) {}
-{% endif %}
 
 // a head's bf16 C tile [rb][cb][64] RMS-normed per token in place (C_QKN: LFM3-VL's q / k norm): the sum of squares
 // of its 80 channels (pads zero) times C_INVN plus C_EPS, c := bf16(c w) rsqrt(..) (the inverse as hi + lo bf16), w the

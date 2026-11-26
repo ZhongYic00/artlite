@@ -124,6 +124,7 @@ C_WALKS = WALKS.block("C_WALKS", 7, at=_PATS_AT - 7)
 # passes)
 GEMM = CMD.kind("gemm", extends=(WALKS,))
 C_BIAS = GEMM.word("C_BIAS", at=64)
+C_ZBIAS = GEMM.word("C_ZBIAS", at=64 + 640)  # (a gate's pass has no bias: the C tile's zeros, 160 B, past 16 passes')
 ROPE = CMD.kind("rope gemm", extends=(WALKS,))
 ROPE.word("C_BIAS", at=64)
 C_QKW = ROPE.block("C_QKW", 80, at=_PATS_AT - CALL * NCALL)  # (with C_QKN: its heads' norm weights, 80 bf16 (m 16: 160))
@@ -157,6 +158,7 @@ REC_SLOT = 22  # (GroupNorm records per B slot)
 def consts() -> dict[str, int]:
     """The command words and values the core's kernels take."""
     return (CMD.consts(GEMM, ROPE, CONV, ATTN, APPLY, DW1)
+            | {"C_ZBIAS": C_ZBIAS}
             | {"C_KMASK": C_KMASK, "DW_STRIP": DW_STRIP, "DW_C": DW_C, "DW_MASK": DW_MASK, "DW1_STRIP": DW1_STRIP,
                "REC_GN": REC_GN, "REC_SLOT": REC_SLOT})
 
@@ -210,7 +212,8 @@ def shift_masks(joined: bool = False) -> bytes:
 
 def source(*, win: str = "", gate: bool = False, dit: bool = False) -> str:
     """win: a counter window (``WINS``); gate: the DiT's per-channel gate (role x's ``gres``: ``ops.adaln``), registered
-    only in a design that asks for it (the shared design's every page is within 64 B of 16 KB); dit: a single-stream
+    only in a design that also asks for the DiT's resident (``dit``: the shared design's every page is within 64 B of
+    16 KB, the DiT profile's conv/shift/GroupNorm-stats diet leaves 2 576 B); dit: a single-stream
     DiT's design, which runs no conv (nor its lane shift) and no GroupNorm statistics: 2 496 B off its resident code,
     which is what lets the d-160 attention's page (7 184 B) into 16 KB."""
     from . import design as d

@@ -118,6 +118,7 @@ class VisionDesign(ArtcOperator):
         lane shift and the GroupNorm statistics (2 496 B: what lets the d-160 attention's page into 16 KB)."""
         super().__init__()
         self.win, self.gate, self.dit = win, gate, dit
+        assert not gate or dit, "the gate is resident in the DiT profile: gate needs dit"
         self.roles = tuple(Role(r) for r in roles) if roles else None
 
     def get_kernel_src(self) -> str:

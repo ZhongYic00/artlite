@@ -250,9 +250,7 @@ class Gemm:
 
     @property
     def role(self) -> Role | None:
-        """The page of the output's epilogue (None: the resident code; a gate's ``gres``: role x)."""
-        if self.gate is not None:
-            return Role.X
+        """The page of the output's epilogue (None: the resident code: a gate's ``gres`` is resident in the DiT profile)."""
         kind = OUT[self.out]
         return kind.silu if self.act == Act.SILU and kind.silu else kind.role
 
@@ -298,6 +296,7 @@ class Gemm:
         elif self.gate is not None:
             g = self.gate_bytes(self.gate, row)
             out[4 * K.C_BIAS:4 * K.C_BIAS + g.size] = g
+            out[4 * K.C_ZBIAS:4 * K.C_ZBIAS + 160] = 0  # (the C tile's zeros: a gated pass has no bias)
         return out
 
     def tiles(self, row: int) -> range:
