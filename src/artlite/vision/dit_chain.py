@@ -73,20 +73,22 @@ def head_prep(x: np.ndarray, angles: np.ndarray, g: np.ndarray) -> np.ndarray:
     return out
 
 
-def attn(q: np.ndarray, k: np.ndarray, v: np.ndarray) -> np.ndarray:
+def attn(q: np.ndarray, k: np.ndarray, v: np.ndarray, *, chunk: int = 4096) -> np.ndarray:
     """THE INTERFACE: the joint sequence's attention (the queries ``q``, the keys ``k`` and values ``v`` of the padded
-    streams). Device: the prefill overlay's ``AttnOperator`` — non-causal (``Kind.NONCAUSAL``), ``Shape(hd=128, qh=3,
-    per=1)``, one chunk per ~4096 tokens; its prototype's measured parameters go here. Host fallback (below): softmax
-    attention over the bfp16 operands, per head — the operator's own reference arithmetic."""
-    qq = q8(q)[:, :DM].reshape(-1, HEADS, HD).transpose(1, 0, 2)
+    streams). Each chunk of ``chunk`` queries attends to the *whole* KV (the prefill operator's non-causal semantics:
+    ``Kind.NONCAUSAL``, ``Shape(hd=128, qh=3, per=1)``, a chunk of ~4096 tokens; its prototype's measured parameters
+    set ``chunk``). Host fallback (below): softmax attention over the bfp16 operands, per head — the operator's own
+    reference arithmetic."""
     kk = q8(k)[:, :DM].reshape(-1, HEADS, HD).transpose(1, 0, 2)
     vv = q8(v)[:, :DM].reshape(-1, HEADS, HD).transpose(1, 0, 2)
-    sc = np.einsum("htd,hsd->hts", qq, kk) / np.sqrt(HD)
-    e = np.exp(sc - sc.max(-1, keepdims=True))
-    p = bf(e / e.sum(-1, keepdims=True))
-    o = np.einsum("hts,hsd->thd", p, vv).reshape(len(q), DM)  # (thd: tokens, heads, dims already)
     out = np.zeros((len(q), DP), np.float32)
-    out[:, :DM] = o
+    for c0 in range(0, len(q), chunk):
+        qq = q8(q[c0:c0 + chunk])[:, :DM].reshape(-1, HEADS, HD).transpose(1, 0, 2)
+        sc = np.einsum("htd,hsd->hts", qq, kk) / np.sqrt(HD)
+        e = np.exp(sc - sc.max(-1, keepdims=True))
+        p = bf(e / e.sum(-1, keepdims=True))
+        o = np.einsum("hts,hsd->thd", p, vv).reshape(-1, DM)  # (thd: tokens, heads, dims already)
+        out[c0:c0 + chunk, :DM] = o
     return out
 
 
