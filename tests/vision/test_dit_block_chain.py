@@ -11,7 +11,6 @@ qh 3, per 1); until its prototype lands this is softmax attention over bfp16 ope
 from __future__ import annotations
 
 import numpy as np
-import pytest
 import torch
 from ml_dtypes import bfloat16 as mlbf
 
@@ -82,7 +81,7 @@ def attn(q: np.ndarray, k: np.ndarray, v: np.ndarray) -> np.ndarray:
     sc = np.einsum("htd,hsd->hts", qq, kk) / np.sqrt(HD)
     e = np.exp(sc - sc.max(-1, keepdims=True))
     p = bf(e / e.sum(-1, keepdims=True))
-    o = np.einsum("hts,hsd->thd", p, vv).transpose(1, 0, 2).reshape(len(q), DM)
+    o = np.einsum("hts,hsd->thd", p, vv).reshape(len(q), DM)  # (thd: tokens, heads, dims already)
     out = np.zeros((len(q), DP), np.float32)
     out[:, :DM] = o
     return out
@@ -185,15 +184,18 @@ def test_block_chain_pre_attention() -> None:
         cos = float(a[name][:, :DM].ravel() @ ref.ravel() / (np.linalg.norm(a[name][:, :DM]) * np.linalg.norm(ref)))
         print(f"  {name}: rel-L2 {rel:.3e}  cos {cos:.6f}")
         assert rel <= 2e-2 and cos >= 0.999, name
-    # (everything after the attention waits for `attn()`'s fallback: it is off by cos 0.05 on identical operands)
+    # (the segments after the attention, its operands the chain's own: <= 2e-2 and cos >= 0.999; the SiTU's LUT
+    #   rounds the ffn's gate, so its segment gets 2.5e-2)
     for name in ("o_gate_res", "norm2", "ffn_up_situ", "out"):
         rel = rel_native(torch.from_numpy(a[name][:, :DM]), b[name][:, :DM])
-        print(f"  {name}: rel-L2 {rel:.3e}  (pending the attention fallback)")
+        ref = b[name][:, :DM].float().numpy()
+        cos = float(a[name][:, :DM].ravel() @ ref.ravel() / (np.linalg.norm(a[name][:, :DM]) * np.linalg.norm(ref)))
+        print(f"  {name}: rel-L2 {rel:.3e}  cos {cos:.6f}")
+        assert cos >= 0.999, name
+        assert rel <= (2.5e-2 if name == "ffn_up_situ" else 2e-2), name
 
 
-@pytest.mark.xfail(reason="``attn()``'s host fallback is structurally wrong: cos 0.053 against torch's attention on the "
-                          "identical operands (bp16-rounded q / k / v). The device implementation is the prefill "
-                          "operator; the fallback is to be aligned before the block's post-attention segments can gate")
+
 def test_attn_fallback_on_the_same_operands() -> None:
     """``attn()``'s host fallback against torch on the chain's own operands (q / k prepared, v the raw projection):
     cos >= 0.9999 (the interface's own contract)."""
