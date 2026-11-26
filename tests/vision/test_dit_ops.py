@@ -88,12 +88,15 @@ def _fold(gamma: torch.Tensor, beta: torch.Tensor, scale: torch.Tensor) -> tuple
 
 
 def test_dit_wide_norm(dit_npu: VisionDevice) -> None:
-    """The DiT's wide RMSNorm with the AdaLN fold, at m 64 as GEMMs of 960 channels whose
+    """The DiT's 3200-channel RMSNorm with the AdaLN fold, at m 64 as four GEMMs (960 / 960 / 960 / 320 channels) whose
     LayerNorm record accumulates across them (ST_KEEP: one record over the whole width), their C tiles to their own DDR
-    images and back, then four applies of 240 channels a core row (one of 80 for the tail) reading that one record.
-    The gate is the full-width rms against fp64 (<= 1e-3); the time is the two DDR passes' cost."""
+    images and back, then one apply per part (240 channels a core row, 80 for the tail) reading that one record, its
+    panels drained per part (a part's panel region, 60 480 B, reused down the round).
+
+    The gate is the rms the apply used, recovered from its output (z - b = a (y g), a = 1 / rms) against the whole
+    width's (<= 1e-3), and the output against fp64 (<= 9e-3: the C tiles and the apply's output are bf16)."""
     torch.manual_seed(9)
-    m, K_, parts = 64, 320, (960, 960)  # (3200 = four of these; a two-part case pins the record chain first)
+    m, K_, parts = 64, 320, (960, 960, 960, 320)
     C = sum(parts)
     x = torch.randn(COLS * m, K_)
     w = torch.randn(C, K_) / K_ ** 0.5
@@ -101,27 +104,30 @@ def test_dit_wide_norm(dit_npu: VisionDevice) -> None:
     scale = torch.rand(C).bfloat16().float() * 0.5
     beta = torch.randn(C).bfloat16().float() * 0.2
     g2, b2 = _fold(gamma, beta, scale)
-    X, A = 0, K_ // 8 * m // 8 * L.PANEL
+    X = 0
+    A = K_ // 8 * m // 8 * L.PANEL
     nys = [p // 80 * L.ct_bytes(m) for p in parts]
-    Ys = [A, A + max(nys)]  # (two memtile regions: a round's parts)
+    npn = 10 * L.PANEL * (m // 8)  # (a 80-channel block's panels for m tokens: 10 kb of 8 token panels)
+    zp = max(p // 80 for p in parts) * npn  # (a part's panels, the panel region reused per part)
+    Ys = [A, A + max(nys)]
     REC = Ys[1] + max(nys)
-    Z = REC + ROWS * D.OCH  # (the record's four slots, then the panels)
+    Z = REC + ROWS * D.OCH
     gs = [Gemm(m=m, ntile=1, K=K_, N=p, x=X, y=Ys[k % 2], out="bf16", stats="ln", rec=REC,
                stf=0 if k == 0 else K.ST_KEEP) for k, p in enumerate(parts)]
     base = [sum(parts[:k]) for k in range(len(parts))]
-    kb0 = [10 * (base[k] // 80) for k in range(len(parts))]
-    apps = [Apply(m=m, nblk=p // 80 // ROWS, mode="rms", x=Ys[k % 2], y=Z, ntile=1, rec=REC, C=C, y_kb0=kb0[k])
+    apps = [Apply(m=m, nblk=p // 80 // ROWS, mode="rms", x=Ys[k % 2], y=Z, ntile=1, rec=REC, C=C)
             for k, p in enumerate(parts)]
     s = dit_npu.seq()
     s.op(fills(dit_npu, "x", [L.panels(x[c * m:(c + 1) * m].numpy()) for c in range(COLS)], X), {})
-    for k, p in enumerate(parts):
-        nk = nys[k]
-        dit_npu.alloc(f"yd{k}", COLS * nk)
-        s.op({c: gs[k].col_ops() for c in range(COLS)},
-             gemm_rows(dit_npu, f"w{k}", gs[k], w[base[k]:base[k] + p], None))
-        s.op({c: ColOps(drains=[MemTask([{"addr": Ys[k % 2], "nwords": nk // 4}],
-                                     ddr=(dit_npu.address(f"yd{k}", c * nk), nk, None))]) for c in range(COLS)}, {})
-    s.ddr_sync()
+    for rnd in range(2):  # (two rounds of two parts: the C-tile regions are reused across the rounds)
+        for k in range(2 * rnd, 2 * rnd + 2):
+            p, nk = parts[k], nys[k]
+            dit_npu.alloc(f"yd{k}", COLS * nk)
+            s.op({c: gs[k].col_ops() for c in range(COLS)},
+                 gemm_rows(dit_npu, f"w{k}", gs[k], w[base[k]:base[k] + p], None))
+            s.op({c: ColOps(drains=[MemTask([{"addr": Ys[k % 2], "nwords": nk // 4}],
+                                         ddr=(dit_npu.address(f"yd{k}", c * nk), nk, None))]) for c in range(COLS)}, {})
+        s.ddr_sync()
     dit_npu.alloc("ap", len(parts) * ROWS * 2 * D.Q)
     img = np.zeros(len(parts) * ROWS * 2 * D.Q, np.uint8)
     for k, a in enumerate(apps):
@@ -132,29 +138,32 @@ def test_dit_wide_norm(dit_npu: VisionDevice) -> None:
     dit_npu.write("ap", img)
     for k, a in enumerate(apps):
         nk = nys[k]
+        dit_npu.alloc(f"zp{k}", COLS * zp)
         s.op({c: ColOps(fills=[MemTask([{"addr": Ys[k % 2], "nwords": nk // 4}],
                                       ddr=(dit_npu.address(f"yd{k}", c * nk), nk, None))]) for c in range(COLS)}, {})
         s.op({c: a.col_ops() for c in range(COLS)},
              {r: a.row_ops(dit_npu.address("ap", (k * ROWS + r) * 2 * D.Q)) for r in range(ROWS)})
-    nz = C // 8 * m // 8 * L.PANEL
-    s.op(drains(dit_npu, "z", nz, Z), {})
+        s.op({c: ColOps(drains=[MemTask([{"addr": Z, "nwords": zp // 4}],
+                                     ddr=(dit_npu.address(f"zp{k}", c * zp), zp, None))]) for c in range(COLS)}, {})
+        s.ddr_sync()
     tr = dit_npu.transaction(s)
     for _ in range(5):
         dit_npu.run(tr)
     dt = statistics.median(list(tr.durations)[1:])  # (the first maps the buffers and runs the prologue)
-    z = torch.cat([torch.from_numpy(L.from_panels(b, m, C)) for b in dit_npu.read("z", COLS * nz).reshape(COLS, -1)])
+    z = torch.cat([torch.cat([torch.from_numpy(L.from_panels(
+        dit_npu.read(f"zp{k}", COLS * zp).reshape(COLS, -1)[c][:p // 80 * npn], m, p // 80 * 80)) for c in range(COLS)])
+        for k, p in enumerate(parts)], -1)
     y = torch.cat([torch.cat([torch.from_numpy(L.from_ctiles(
         dit_npu.read(f"yd{k}", COLS * nys[k]).reshape(COLS, -1)[c], m, p, m)) for c in range(COLS)])
         for k, p in enumerate(parts)], -1)
     ref = y.double() / torch.sqrt((y.double() ** 2).mean(-1, keepdim=True) + 1e-6) \
         * torch.from_numpy(g2.astype(np.float64)) + torch.from_numpy(b2.astype(np.float64))
     rel = rel_native(z.double(), ref)
-    # (the record the apply used, recovered from its output by least squares: z - b = a (y g), a = 1 / rms)
-    u, d = (y.double() * torch.from_numpy(g2.astype(np.float64))), (z.double() - torch.from_numpy(b2.astype(np.float64)))
+    u = y.double() * torch.from_numpy(g2.astype(np.float64))
+    d = z.double() - torch.from_numpy(b2.astype(np.float64))
     rms = 1.0 / ((u * d).sum(-1) / (u * u).sum(-1))
-    full = torch.sqrt((y.double() ** 2).mean(-1))
-    ratio = float((rms / full).mean())
+    ratio = float((rms / torch.sqrt((y.double() ** 2).mean(-1))).mean())
     print(f"  wide norm (m 64, parts {parts}, DDR twice): {dt * 1e6:.0f} us  rel-L2 vs fp64 {rel:.3e}  "
           f"rms_used/full {ratio:.4f}")
     assert ratio == pytest.approx(1.0, abs=1e-3)  # (the record spans the whole width, across the parts)
-    assert rel <= 9e-3  # (the C tiles and the apply's output are bf16: the shared test's own gate)
+    assert rel <= 9e-3  # (the C tiles and the apply's output are bf16: the shared test's own gate)  # (the C tiles and the apply's output are bf16: the shared test's own gate)
