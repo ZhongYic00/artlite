@@ -17,6 +17,7 @@ MAX_CHAIN_BDS = 16  # (a GEMM's chained fill: one shim BD per K chunk and block)
 MAX_PASSES = 64  # (a GEMM's BD iterations)
 
 D_MODEL, D_PAD = 3072, 3200
+DP = 3200  # (the padded width: the 80-channel block granularity of the streams)
 F_MODEL, F_PAD = 8192, 8240
 
 
@@ -85,3 +86,39 @@ O_PROJ = Projection("o", D_MODEL, D_MODEL)
 GATE_UP = Projection("gate_up", D_MODEL, 2 * F_MODEL)
 DOWN = Projection("down", F_MODEL, D_MODEL)
 PROJECTIONS = (PATCH_EMBED, QKV, O_PROJ, GATE_UP, DOWN)
+
+
+# ---- the block's two runtime pieces: the per-step modulation and the per-channel gate ------------------------------
+
+import numpy as np
+from ml_dtypes import bfloat16 as _mlbf
+
+MOD_SLOTS = 6  # (a step's modulation: norm 1's scale and shift, its gate, norm 2's, its gate)
+GATE_ALIGN = 64  # (a B-slot's byte alignment: the vision gate's 160-byte command word)
+
+
+def gate_slot(gate: np.ndarray) -> bytes:
+    """The per-channel gate as the B-slot's bf16 bytes (the model's ``DP`` channels, padded to ``GATE_ALIGN``)."""
+    g = np.asarray(gate, np.float32).ravel()
+    assert g.size <= DP, (g.size, DP)
+    out = np.zeros(DP, np.float32)
+    out[:g.size] = g
+    return np.asarray(out).astype(_mlbf).tobytes()
+
+
+def mod_pack(mod6: np.ndarray) -> bytes:
+    """A step's modulation as the side buffer's bytes: ``MOD_SLOTS`` rows of ``DP`` bf16 (the model's 3072 channels,
+    the pads zero) — the fold the norms and the gates read, one buffer for every block of a step."""
+    m = np.asarray(mod6, np.float32)
+    assert m.shape == (MOD_SLOTS, D_MODEL), m.shape
+    out = np.zeros((MOD_SLOTS, DP), np.float32)
+    out[:, :D_MODEL] = m
+    return np.asarray(out).astype(_mlbf).tobytes()
+
+
+def fold_from_mod(mod6: np.ndarray, gamma: np.ndarray, *, which: int) -> tuple[np.ndarray, np.ndarray]:
+    """The fold a step applies to one norm's static weights: ``gamma * (1 + scale)`` and ``shift``, the modulation's
+    slots ``which`` (0: norm 1's, 3: norm 2's) — the runtime path the side buffer feeds."""
+    assert which in (0, 3), which
+    scale, shift = mod6[which + 1], mod6[which]
+    return (np.asarray(gamma, np.float32) * (1 + scale)).astype(np.float32), np.asarray(shift, np.float32)

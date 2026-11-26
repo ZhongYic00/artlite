@@ -25,3 +25,29 @@ def test_the_prefill_tiling_of_the_dit_s_projection_ends() -> None:
     # (the bytes the image carries: the padded shapes' zeros included)
     assert P.PATCH_EMBED.weight_bytes == 1024 * 3072 * 2 == 6_291_456
     assert P.QKV.weight_bytes == 3072 * 9216 * 2 == 56_623_104
+
+
+def test_the_step_s_runtime_pieces() -> None:
+    """#3 / #5's host side: the gate's B-slot bytes, the step's modulation side buffer, and the fold it feeds — the
+    runtime fold must equal the static one (``adaln.fold``) to 1e-6."""
+    import numpy as np
+
+    from artlite.vision import adaln
+    from artlite.vision import moss_plan as P
+
+    rng = np.random.default_rng(3)
+    gate = rng.normal(0, 1, P.D_MODEL)
+    slot = P.gate_slot(gate)
+    assert len(slot) == P.DP * 2 and len(slot) % P.GATE_ALIGN == 0
+    back = np.frombuffer(slot, np.uint8).view(__import__("ml_dtypes").bfloat16).astype(np.float32)
+    assert np.allclose(back[:P.D_MODEL], np.asarray(gate, np.float32).astype(
+        __import__("ml_dtypes").bfloat16).astype(np.float32)) and float(np.abs(back[P.D_MODEL:]).max()) == 0
+    mod6 = rng.normal(0, 0.2, (P.MOD_SLOTS, P.D_MODEL))
+    buf = P.mod_pack(mod6)
+    assert len(buf) == P.MOD_SLOTS * P.DP * 2
+    gamma = 1 + 0.3 * rng.normal(0, 1, P.D_MODEL)
+    for which in (0, 3):
+        g_r, b_r = P.fold_from_mod(mod6, gamma, which=which)
+        g_s, b_s = adaln.fold(gamma, np.zeros(P.D_MODEL), mod6[which + 1], mod6[which])
+        assert np.max(np.abs(g_r - g_s)) <= 1e-6 * np.max(np.abs(g_s)) + 1e-9
+        assert np.max(np.abs(b_r - b_s)) <= 1e-6 * np.max(np.abs(b_s)) + 1e-9
