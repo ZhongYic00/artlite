@@ -20,17 +20,22 @@ from .roles import ROLES, SPECS, Role
 from .seq import Seq
 
 
+def design_roles(*, gate: bool = False, roles: tuple[Role, ...] | None = None) -> tuple[Role, ...]:
+    """The roles a design links and enters: ``VisionDesign.roles`` (None: every role), role x dropped unless its gate is
+    on and added when it is."""
+    sel = tuple(roles) if roles else ROLES
+    if gate and Role.X not in sel:
+        sel += (Role.X,)
+    return sel if gate else tuple(r for r in sel if r is not Role.X)
+
+
 def role_pages(work_dir: str, *, gate: bool = False, roles: tuple[Role, ...] | None = None) -> paging.Pager:
     """The roles' pages (``roles.SPECS``: entries ``sd15_ext_<role>``, then the role's ``more``, called from the main loop
     ``sd15_run``; the GEMM calls the epilogues named by ``RoleSpec.gemm_calls``) of the compiled design in ``work_dir``,
     the same on every core. gate: the design registered role x (the DiT's ``gres``: ``ops.adaln``); roles: the pages a
     design of its own links (None: every role), which is what a model's program may enter."""
     p = K.P
-    sel = tuple(roles) if roles else ROLES
-    if gate and Role.X not in sel:
-        sel += (Role.X,)
-    if not gate:
-        sel = tuple(r for r in sel if r is not Role.X)
+    sel = design_roles(gate=gate, roles=roles)
     pages = {r: (f"{p}_ext_{r}", *(f"{p}_{e}" for e in SPECS[r].more)) for r in sel}
     gemm_calls = dict.fromkeys(f"{p}_{e}" for r in sel for e in SPECS[r].gemm_calls)
     return paging.link(work_dir, pages=pages, pager=f"{p}_pg_self",
@@ -58,7 +63,7 @@ class VisionDevice(ImageStore):
         self.alloc("_nop", D.Q)
         self.write("_nop", nop.view(np.uint8))
         self.pages = {}
-        for role in ROLES:
+        for role in design_roles(gate=self.design.gate, roles=self.design.roles):
             pg = self.pager.slots(role, words=D.Q // 4, n=2)
             self.alloc(f"_page_{role}", pg.nbytes)
             self.write(f"_page_{role}", pg)
