@@ -20,16 +20,21 @@ from .roles import ROLES, SPECS, Role
 from .seq import Seq
 
 
-def role_pages(work_dir: str, *, gate: bool = False) -> paging.Pager:
+def role_pages(work_dir: str, *, gate: bool = False, roles: tuple[Role, ...] | None = None) -> paging.Pager:
     """The roles' pages (``roles.SPECS``: entries ``sd15_ext_<role>``, then the role's ``more``, called from the main loop
     ``sd15_run``; the GEMM calls the epilogues named by ``RoleSpec.gemm_calls``) of the compiled design in ``work_dir``,
-    the same on every core. gate: the design registered role x (the DiT's ``gres``: ``ops.adaln``)."""
+    the same on every core. gate: the design registered role x (the DiT's ``gres``: ``ops.adaln``); roles: the pages a
+    design of its own links (None: every role), which is what a model's program may enter."""
     p = K.P
-    roles = ROLES if gate else tuple(r for r in ROLES if r is not Role.X)
-    pages = {r: (f"{p}_ext_{r}", *(f"{p}_{e}" for e in SPECS[r].more)) for r in roles}
-    gemm_calls = dict.fromkeys(f"{p}_{e}" for r in ROLES for e in SPECS[r].gemm_calls)
+    sel = tuple(roles) if roles else ROLES
+    if gate and Role.X not in sel:
+        sel += (Role.X,)
+    if not gate:
+        sel = tuple(r for r in sel if r is not Role.X)
+    pages = {r: (f"{p}_ext_{r}", *(f"{p}_{e}" for e in SPECS[r].more)) for r in sel}
+    gemm_calls = dict.fromkeys(f"{p}_{e}" for r in sel for e in SPECS[r].gemm_calls)
     return paging.link(work_dir, pages=pages, pager=f"{p}_pg_self",
-                       calls={f"{p}_run": tuple(f"{p}_ext_{r}" for r in ROLES), f"{p}_gemm": tuple(gemm_calls)},
+                       calls={f"{p}_run": tuple(f"{p}_ext_{r}" for r in sel), f"{p}_gemm": tuple(gemm_calls)},
                        roots=(f"{p}_main",), stack=D.STACK, cores=[(c, r + 2) for c in range(COLS) for r in range(ROWS)],
                        state=D.L1["ext"], wake=D.L_WAKE)
 
@@ -46,7 +51,8 @@ class VisionDevice(ImageStore):
         if layout is not None:
             self.restore(layout)
         self._packing: Future[None] | None = None  # (``pack_behind``)
-        self.pager = role_pages(os.path.dirname(self.dev._prog.insts_path), gate=self.design.gate)
+        self.pager = role_pages(os.path.dirname(self.dev._prog.insts_path), gate=self.design.gate,
+                                roles=self.design.roles)
         nop = np.zeros(D.Q // 4, np.int32)
         nop[K.C_KIND] = K.K_NOP
         self.alloc("_nop", D.Q)
