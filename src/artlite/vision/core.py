@@ -208,7 +208,9 @@ def shift_masks(joined: bool = False) -> bytes:
     return bytes(0 if cut(d, i) else 0xFF for d in range(2) for i in range(576))
 
 
-def source(*, win: str = "") -> str:
+def source(*, win: str = "", gate: bool = False) -> str:
+    """win: a counter window (``WINS``); gate: the DiT's per-channel gate (role x's ``gres``: ``ops.adaln``), registered
+    only in a design that asks for it (the shared design's every page is within 64 B of 16 KB)."""
     from . import design as d
     assert win in ("",) + WINS, win
     assert paging.header() not in (K_NOP, K_TABLE, K_GEMM, K_APPLY, K_ATTN, K_WATTN, K_DW, K_DW1), "a command kind reads as a page"
@@ -216,5 +218,5 @@ def source(*, win: str = "") -> str:
         p=P, pager=paging.source(P, wake=d.L_WAKE, send=d.L_SEND), header=paging.header(), lock_base=paging.LOCK_BASE,
         L_DONE=d.L_DONE, macf=render_mac(name=f"{P}_macf", k=d.KT, f32=True, nbr_arg=True, pats=True, c2_bank="b"),
         pvm=render_mac(name=f"{P}_pvm", k=32, f32=True, nbr_arg=True), Q=d.Q,
-        gelu_tmax=kmath.GELU.t_max, win=win, CALL=CALL, CROSS=CROSS, A_OBJ=d.A_OBJ, WinGate=WIN_GATE, R23=d.R23, A_HI=d.A_HI, QS=(d.A_OBJ // 2 + d.A_HI) // 4, OCH=d.OCH, OSL=d.OSL, NO=d.NO, WS=d.WS, TAB=d.TAB,
+        gelu_tmax=kmath.GELU.t_max, win=win, gate=gate, CALL=CALL, CROSS=CROSS, A_OBJ=d.A_OBJ, WinGate=WIN_GATE, R23=d.R23, A_HI=d.A_HI, QS=(d.A_OBJ // 2 + d.A_HI) // 4, OCH=d.OCH, OSL=d.OSL, NO=d.NO, WS=d.WS, TAB=d.TAB,
         **consts())

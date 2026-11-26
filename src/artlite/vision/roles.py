@@ -25,6 +25,7 @@ class Role(StrEnum):
     S = "s"  # attention of d 160
     E = "e"  # LFM3-Audio's speech generator epilogues
     G = "g"  # the d-160 attention with per-query masks and the output gate
+    X = "x"  # a GEMM's per-channel gate before its residual add (a DiT's AdaLN gate, ``adaln``)
 
 
 @dataclass(frozen=True)
@@ -49,5 +50,6 @@ SPECS: dict[Role, RoleSpec] = {
     Role.S: RoleSpec(),
     Role.E: RoleSpec(gemm_calls=("ext_e",)),
     Role.G: RoleSpec(),
+    Role.X: RoleSpec(more=("gres",), gemm_calls=("gres",)),  # (the resident GEMM calls ``gres`` through ext[2])
 }
 ROLES = tuple(Role)

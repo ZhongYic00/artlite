@@ -135,6 +135,9 @@ class Gemm:
     count (the record window). tsplit: core rows per channel slice: row r computes slice r // tsplit (N tsplit / 4
     channels) for the (r % tsplit)-th of tsplit parts of the tiles (``tiles``).
 
+    gate: a per-output-channel multiplier of the pass's output (bf16, N of them, a DiT's AdaLN gate, ``ops.adaln``): the
+    fp32 C tile times it before the residual add (``core``'s ``_gate_f``), the command's bias area carrying it (a gate
+    and a bias do not share an op; out "bf16" with res only, one channel slice).
     hilo: the weights as two bfp16 parts, hi = bfp16(w) and lo = bfp16(w - hi) (about bf16's precision): K doubled, per
     pass the hi k-tiles, then the lo ones on the A panels walked again (twice the MACs and weight bytes). packed (bf16,
     N 320): row r's block of tile t at y + r ``packed_block`` + t m 160 (the C tiles without their chunks' padding: a
@@ -166,6 +169,7 @@ class Gemm:
     qkn: np.ndarray | None = None
     qkn_n: int = 64
     qkn_eps: float = 1e-5
+    gate: np.ndarray | None = None
     packed: bool = False
 
     def __post_init__(self) -> None:
@@ -234,6 +238,9 @@ class Gemm:
             "packed: bf16 outputs of N 320, one slice, no residual"
         assert self.tsplit in (1, 2, 4) and self.ntile % self.tsplit == 0 and (self.tsplit == 1 or out == Out.BF16), \
             f"tsplit {self.tsplit} of {self.ntile} tiles"
+        if self.gate is not None:
+            assert out == Out.BF16 and self.res is not None and self.tsplit == 1, "a gate: bf16 with a residual"
+            assert np.shape(self.gate) == (self.N,) and not self.packed, "a gate: one per output channel"
 
     @property
     def packed_block(self) -> int:
@@ -243,7 +250,9 @@ class Gemm:
 
     @property
     def role(self) -> Role | None:
-        """The page of the output's epilogue (None: the resident code)."""
+        """The page of the output's epilogue (None: the resident code; a gate's ``gres``: role x)."""
+        if self.gate is not None:
+            return Role.X
         kind = OUT[self.out]
         return kind.silu if self.act == Act.SILU and kind.silu else kind.role
 
@@ -279,10 +288,16 @@ class Gemm:
             cmd.at(K.C_CALLS, cv.words(self.nch))
             assert K.C_BIAS * 4 + self.npo * 160 <= K.C_MASKS * 4, "the passes' biases past the conv's masks"
             cmd.bytes()[4 * K.C_MASKS:4 * K.C_MASKS + 1152] = np.frombuffer(K.shift_masks(cv.joined), np.uint8)
+        assert bias is None or self.gate is None, "a gate fills the bias area: one of the two per op"
+        if self.gate is not None:
+            cmd.set([K.C_GATE], [1])  # (the pass's bias area holds its gate: ``_gate_f`` after the MAC)
         out = cmd.bytes().copy()
         if bias is not None:
             b = self.bias_bytes(bias, row)
             out[4 * K.C_BIAS:4 * K.C_BIAS + b.size] = b
+        elif self.gate is not None:
+            g = self.gate_bytes(self.gate, row)
+            out[4 * K.C_BIAS:4 * K.C_BIAS + g.size] = g
         return out
 
     def tiles(self, row: int) -> range:
@@ -293,6 +308,10 @@ class Gemm:
     def bias_bytes(self, bias: np.ndarray, row: int) -> np.ndarray:
         """The command's biases (at word C_BIAS): row ``row``'s of its passes, bf16."""
         return np.asarray(bias, np.float32)[self.weight_rows(row)].astype(bfloat16).view(np.uint8)
+
+    def gate_bytes(self, gate: np.ndarray, row: int) -> np.ndarray:
+        """The command's gate (at word C_BIAS, the bias's walk): row ``row``'s passes' output channels, bf16 [pass][80]."""
+        return np.asarray(gate, np.float32)[self.weight_rows(row)].astype(bfloat16).view(np.uint8)
 
     def weight_rows(self, row: int) -> np.ndarray:
         """Row ``row``'s weight rows of the op's passes in order (GEGLU: per pass [hid 40 | gate 40])."""

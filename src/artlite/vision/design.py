@@ -109,13 +109,15 @@ class VisionDesign(ArtcOperator):
 
     ENDPOINTS: ClassVar[dict[str, tuple[int, int]]] = {"D": (txn.MM2S, 0), "B": (txn.MM2S, 1), "O": (txn.S2MM, 0)}
 
-    def __init__(self, *, win: str = ""):
-        """win: a region of the core program between event0 / event1 (counter windows: ``core.WINS``)."""
+    def __init__(self, *, win: str = "", gate: bool = False):
+        """win: a region of the core program between event0 / event1 (counter windows: ``core.WINS``); gate: register
+        the DiT's per-channel gate (role x's ``gres``, ``ops.adaln``) — off in the shared design, whose every page is
+        within 64 B of 16 KB; a DiT design of its own asks for it."""
         super().__init__()
-        self.win = win
+        self.win, self.gate = win, gate
 
     def get_kernel_src(self) -> str:
-        return core.source(win=self.win)
+        return core.source(win=self.win, gate=self.gate)
 
     def get_arg_spec(self) -> list[ArgSpec]:
         return [ArgSpec(ArgDirection.IN, (4096,), bfloat16), ArgSpec(ArgDirection.OUT, (4096,), bfloat16)]

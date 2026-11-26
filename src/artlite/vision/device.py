@@ -16,16 +16,17 @@ from ..overlay import OverlayDevice, Transaction
 from . import core as K
 from . import design as D
 from .images import ImageStore
-from .roles import ROLES, SPECS
+from .roles import ROLES, SPECS, Role
 from .seq import Seq
 
 
-def role_pages(work_dir: str) -> paging.Pager:
+def role_pages(work_dir: str, *, gate: bool = False) -> paging.Pager:
     """The roles' pages (``roles.SPECS``: entries ``sd15_ext_<role>``, then the role's ``more``, called from the main loop
     ``sd15_run``; the GEMM calls the epilogues named by ``RoleSpec.gemm_calls``) of the compiled design in ``work_dir``,
-    the same on every core."""
+    the same on every core. gate: the design registered role x (the DiT's ``gres``: ``ops.adaln``)."""
     p = K.P
-    pages = {r: (f"{p}_ext_{r}", *(f"{p}_{e}" for e in SPECS[r].more)) for r in ROLES}
+    roles = ROLES if gate else tuple(r for r in ROLES if r is not Role.X)
+    pages = {r: (f"{p}_ext_{r}", *(f"{p}_{e}" for e in SPECS[r].more)) for r in roles}
     gemm_calls = dict.fromkeys(f"{p}_{e}" for r in ROLES for e in SPECS[r].gemm_calls)
     return paging.link(work_dir, pages=pages, pager=f"{p}_pg_self",
                        calls={f"{p}_run": tuple(f"{p}_ext_{r}" for r in ROLES), f"{p}_gemm": tuple(gemm_calls)},
@@ -45,7 +46,7 @@ class VisionDevice(ImageStore):
         if layout is not None:
             self.restore(layout)
         self._packing: Future[None] | None = None  # (``pack_behind``)
-        self.pager = role_pages(os.path.dirname(self.dev._prog.insts_path))
+        self.pager = role_pages(os.path.dirname(self.dev._prog.insts_path), gate=self.design.gate)
         nop = np.zeros(D.Q // 4, np.int32)
         nop[K.C_KIND] = K.K_NOP
         self.alloc("_nop", D.Q)
