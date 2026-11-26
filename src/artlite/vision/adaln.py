@@ -42,11 +42,14 @@ def fold(gamma: np.ndarray, beta: np.ndarray, scale: np.ndarray, shift: np.ndarr
     return g.astype(np.float32), b.astype(np.float32)
 
 
-def apply(x: np.ndarray, gamma: np.ndarray, beta: np.ndarray, *, eps: float = 1e-6) -> np.ndarray:
+def apply(x: np.ndarray, gamma: np.ndarray, beta: np.ndarray, *, eps: float = 1e-6,
+          mean_square: np.ndarray | None = None) -> np.ndarray:
     """The apply's arithmetic, bf16 out: ``(x a) * s + t`` with ``a = 1 / rms`` fp32, ``s`` and ``t`` the fp32
-    coefficients split to bf16 hi + lo (``Apply.gamma_beta``'s slots), one rounding at the end."""
+    coefficients split to bf16 hi + lo (``Apply.gamma_beta``'s slots), one rounding at the end. mean_square: the rms
+    over a wider width than x (the apply reads the producer's record: a 3200-channel norm's halves share it)."""
     x = np.asarray(x, np.float32)
-    a = 1.0 / np.sqrt((x * x).mean(-1, keepdims=True) + eps)
+    ms = (x * x).mean(-1, keepdims=True) if mean_square is None else np.asarray(mean_square, np.float32).reshape(-1, 1)
+    a = 1.0 / np.sqrt(ms + eps)
     v = x * a
     sh, sl = split2(gamma)
     th, tl = split2(beta)
@@ -67,3 +70,39 @@ def gate_res(gate: np.ndarray, delta: np.ndarray, res: np.ndarray) -> np.ndarray
     hi, lo = split2(d)
     g = np.asarray(gate, np.float32)
     return bf(hi.astype(np.float32) * g + lo.astype(np.float32) * g + np.asarray(res, np.float32))
+
+
+def rope_angles(height: int, width: int, text_len: int, *, bands: int = 16, base: float = 1e4) -> np.ndarray:
+    """The joint sequence's phases ((r, f, h, w) * ``bands`` each, 4 * bands of them): the video tokens (r 0, f the text
+    length, h / w centred), then the text ones (r 0, f their index, h and w 0: only the f axis turns)."""
+    b = 1.0 / (base ** (np.arange(bands, dtype=np.float64) / bands))
+    h, w = np.meshgrid(np.arange(height), np.arange(width), indexing="ij")
+    img = np.stack([np.zeros_like(h), np.full_like(h, text_len), h, w], -1).reshape(-1, 4).astype(np.float64)
+    img[:, 2] -= (height - 1) / 2
+    img[:, 3] -= (width - 1) / 2
+    txt = np.zeros((text_len, 4))
+    txt[:, 1] = np.arange(text_len)
+    return (np.concatenate((img, txt))[:, :, None] * b[None, None, :]).reshape(len(img) + text_len, 4 * bands)
+
+
+def rope_rot(x: np.ndarray, angles: np.ndarray, *, rotated: int = 128) -> np.ndarray:
+    """Rotate-half over the first ``rotated`` channels of each head (``pipeline_moss_image._rotate``): x cos +
+    (-b, a) sin, one bf16 rounding. The DiT's head of 128 turns whole: 64 phases (4 axes of 16 bands) over the pairs
+    (k, k + 64)."""
+    x = np.asarray(x, np.float32).copy()
+    half = rotated // 2
+    cos = np.cos(angles).astype(np.float32)
+    sin = np.sin(angles).astype(np.float32)
+    mid = (1,) * (x.ndim - 2)  # (a head axis between the tokens and the dims)
+    cos = np.concatenate((cos, cos), -1).reshape(len(cos), *mid, rotated)
+    sin = np.concatenate((sin, sin), -1).reshape(len(sin), *mid, rotated)
+    a, b = x[..., :half], x[..., half:rotated]
+    x[..., :rotated] = x[..., :rotated] * cos + np.concatenate((-b, a), -1) * sin
+    return bf(x)
+
+
+def head_rms(x: np.ndarray, gamma: np.ndarray, *, eps: float = 1e-5) -> np.ndarray:
+    """A q / k head's RMSNorm over its whole width (the DiT's per-head norm), bf16 out: (x / rms) * gamma."""
+    x = np.asarray(x, np.float32)
+    a = 1.0 / np.sqrt((x * x).mean(-1, keepdims=True) + eps)
+    return bf(bf(x * a) * np.asarray(gamma, np.float32).ravel()[: x.shape[-1]])
