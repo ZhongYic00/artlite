@@ -12,83 +12,32 @@ from __future__ import annotations
 
 import numpy as np
 import torch
-from ml_dtypes import bfloat16 as mlbf
 
 from artlite.vision import adaln
-from artlite.vision import layout as L
+from artlite.vision.dit_chain import (
+    DM,
+    DP,
+    FM,
+    FP,
+    HD,
+    HEADS,
+    attn,
+    bf,
+    head_prep,
+    linear,
+    norm,
+    padc,
+    patch_embed,
+    padv,
+    q8,
+    situ,
+    wpad2,
+)
 
 from ..numerics import rel_native
 
-DM, DP = 3072, 3200
-FM, FP = 8192, 8240
-HEADS, HD = 24, 128
 T_Q, T_KV, TXT = 64, 512, 32
 Q_VID, KV_VID = (2, 16), (2, 240)  # (h*w + TXT = 64 / 512: the sequence lengths the angles must match)
-
-
-def q8(x: np.ndarray) -> np.ndarray:
-    x = np.asarray(x, np.float32)
-    return L.unblocks(L.blocks(np.ascontiguousarray(x.reshape(*x.shape[:-1], -1, 8)))).reshape(x.shape)
-
-
-def bf(x: np.ndarray) -> np.ndarray:
-    return np.asarray(x, np.float32).astype(mlbf).astype(np.float32)
-
-
-def linear(w: np.ndarray, a: np.ndarray) -> np.ndarray:
-    """A GEMM as the design runs it: bfp16 operands, fp32 accumulate, bf16 out."""
-    return bf(q8(a) @ q8(np.asarray(w, np.float32)).T)
-
-
-def padv(v: np.ndarray) -> np.ndarray:
-    v = np.asarray(v, np.float32).ravel()
-    return np.pad(v, (0, DP - v.size))
-
-
-def padc(x: np.ndarray) -> np.ndarray:
-    x = np.asarray(x, np.float32)
-    return np.pad(x, [(0, 0), (0, DP - x.shape[1])])
-
-
-def wpad2(w: np.ndarray) -> np.ndarray:
-    """A (out, in) weight padded to (DP, DP) (the pads zero)."""
-    return np.pad(np.asarray(w, np.float32), [(0, DP - w.shape[0]), (0, DP - w.shape[1])])
-
-
-def norm(x: np.ndarray, g: np.ndarray, b: np.ndarray) -> np.ndarray:
-    """``adaln.apply``: (x / rms) * g + b, the modulation folded into g / b, one bf16 rounding. The rms is over the
-    model's real 3072 dims (the design's record), not the 3200-wide padded row."""
-    ms = (np.asarray(x, np.float32)[:, :DM] ** 2).mean(-1)
-    return adaln.apply(x, g, b, mean_square=ms)
-
-
-def head_prep(x: np.ndarray, angles: np.ndarray, g: np.ndarray) -> np.ndarray:
-    """The padded stream's real dims as 24 heads of 128, each head's RMSNorm (``adaln.head_rms``), then the DiT's
-    rotate-half (``adaln.rope_rot``), padded to 3200 again."""
-    y = adaln.head_rms(np.asarray(x, np.float32)[:, :DM].reshape(-1, HEADS, HD), g)
-    y = adaln.rope_rot(y, angles)
-    out = np.zeros((len(x), DP), np.float32)
-    out[:, :DM] = y.reshape(len(x), DM)
-    return out
-
-
-def attn(q: np.ndarray, k: np.ndarray, v: np.ndarray) -> np.ndarray:
-    """THE INTERFACE: the joint sequence's attention. Device: the prefill overlay's ``AttnOperator`` (non-causal,
-    ``Shape(hd=128, qh=3, per=1)``, a chunk of ~4096 tokens); here softmax attention over bfp16 operands per head."""
-    qq = q8(q)[:, :DM].reshape(-1, HEADS, HD).transpose(1, 0, 2)
-    kk = q8(k)[:, :DM].reshape(-1, HEADS, HD).transpose(1, 0, 2)
-    vv = q8(v)[:, :DM].reshape(-1, HEADS, HD).transpose(1, 0, 2)
-    sc = np.einsum("htd,hsd->hts", qq, kk) / np.sqrt(HD)
-    e = np.exp(sc - sc.max(-1, keepdims=True))
-    p = bf(e / e.sum(-1, keepdims=True))
-    o = np.einsum("hts,hsd->thd", p, vv).reshape(len(q), DM)  # (thd: tokens, heads, dims already)
-    out = np.zeros((len(q), DP), np.float32)
-    out[:, :DM] = o
-    return out
-
-
-def situ(hidden: np.ndarray, gate: np.ndarray) -> np.ndarray:
-    return (4.0 * np.tanh(gate / 4.0) * (1 / (1 + np.exp(-gate))) * (25.0 * np.tanh(hidden / 25.0))).astype(np.float32)
 
 
 def inputs(seed: int = 11) -> dict:
