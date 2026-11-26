@@ -110,17 +110,18 @@ class VisionDesign(ArtcOperator):
 
     ENDPOINTS: ClassVar[dict[str, tuple[int, int]]] = {"D": (txn.MM2S, 0), "B": (txn.MM2S, 1), "O": (txn.S2MM, 0)}
 
-    def __init__(self, *, win: str = "", gate: bool = False, roles: tuple[str, ...] | None = None):
+    def __init__(self, *, win: str = "", gate: bool = False, dit: bool = False, roles: tuple[str, ...] | None = None):
         """win: a region of the core program between event0 / event1 (counter windows: ``core.WINS``); gate: register
         the DiT's per-channel gate (role x's ``gres``, ``ops.adaln``) — off in the shared design, whose every page is
         within 64 B of 16 KB; roles: the pages this design links (None: every role), a design of its own linking only
-        the roles its program enters."""
+        the roles its program enters; dit: a single-stream DiT's design, whose resident code leaves out the conv, its
+        lane shift and the GroupNorm statistics (2 496 B: what lets the d-160 attention's page into 16 KB)."""
         super().__init__()
-        self.win, self.gate = win, gate
+        self.win, self.gate, self.dit = win, gate, dit
         self.roles = tuple(Role(r) for r in roles) if roles else None
 
     def get_kernel_src(self) -> str:
-        return core.source(win=self.win, gate=self.gate)
+        return core.source(win=self.win, gate=self.gate, dit=self.dit)
 
     def get_arg_spec(self) -> list[ArgSpec]:
         return [ArgSpec(ArgDirection.IN, (4096,), bfloat16), ArgSpec(ArgDirection.OUT, (4096,), bfloat16)]

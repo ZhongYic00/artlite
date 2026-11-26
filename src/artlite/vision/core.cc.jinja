@@ -385,9 +385,11 @@ __attribute__((noinline, minsize)) void {{ p }}_gemm({{ p }}_st &s, int32_t *cb,
 {% else %}
       {{ p }}_bias_f((const bfloat16 *)(ws + {{ C_BIAS }}) + 80 * p, cf, nrb);
 {% endif %}
+{% if not dit %}
       if (ws[{{ C_CONV }}])
         {{ p }}_conv(s, ws, cf, (uint8_t *)tab, (unsigned)ws[{{ C_TPAR }}] >> t & 1);
       else
+{% endif %}
       for (int kt = 0; kt < nkt; kt += kpo) {
         int32_t *a = {{ p }}_take_a(s);
         const int n = nkt - kt < kpo ? nkt - kt : kpo;
@@ -421,9 +423,13 @@ __attribute__((noinline, minsize)) void {{ p }}_gemm({{ p }}_st &s, int32_t *cb,
         {{ p }}_give_a(s, a);
       }
       if (!nres) {{ p }}_res_f2b((const bfloat16 *)(ws + {{ C_ZERO }}), cf, c, m * 80, 0, 0);  // (zeros: the command's)
+{% if not dit %}
       if (stats == {{ S_GN }})
         {{ p }}_gnst(c, rec, nrb, ws[{{ C_CH0 }}] + 80 * p, ws[{{ C_GSIZE }}], ws[{{ C_GINV }}], ws[{{ C_G0 }}]);
       else if (stats == {{ S_LN }})
+{% else %}
+      if (stats == {{ S_LN }})
+{% endif %}
         {{ p }}_lnst(c, rec, nrb);
       int nbytes = m * 160;
       if (om == {{ O_BFP16 }}) {
