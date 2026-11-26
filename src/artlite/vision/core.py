@@ -107,7 +107,7 @@ K_DW, K_DW1 = _H.values("K_DW K_DW1", of="kind", start=8)  # (not paging.header(
 O_BF16, O_BFP16, O_GEGLU, O_VT, O_DS, O_GELU, O_ROPE = _H.values("O_BF16 O_BFP16 O_GEGLU O_VT O_DS O_GELU O_ROPE", of="out")
 S_NONE, S_GN, S_LN = _H.values("S_NONE S_GN S_LN", of="stats")
 A_GN, A_GNSILU, A_LN, A_RMS = _H.values("A_GN A_GNSILU A_LN A_RMS", of="apply", start=1)
-E_ROPE40, E_F32, E_GATE = _H.values("E_ROPE40 E_F32 E_GATE", of="epi", start=1)
+E_ROPE40, E_F32, E_GATE, E_DIT = _H.values("E_ROPE40 E_F32 E_GATE E_DIT", of="epi", start=1)
 # (C_STF: a statistics record continued from / kept for the next op: one record over several ops; LayerNorm's: ops of one tile)
 ST_KEEP, ST_HOLD = _H.values("ST_KEEP ST_HOLD", of="stf", start=1)
 

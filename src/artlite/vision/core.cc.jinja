@@ -1667,6 +1667,27 @@ static __attribute__((noinline)) void {{ p }}_rope40(bfloat16 *__restrict c, con
   }
 }
 
+{% if dit %}
+// the DiT's head of 160 (a real 128 + 32 pads) in two passes A / B: the pairs (k, k + 64) cross them — k 0..15 the
+// second half in A's channels 64..79, k 16..63 in B's 0..47. t: per rb cos then sin, 64 channels x 8 tokens each
+static __attribute__((noinline)) void {{ p }}_rope_dit(bfloat16 *__restrict a, bfloat16 *__restrict b,
+                                                     const bfloat16 *__restrict t, int nrb) {
+  aie::set_rounding(aie::rounding_mode::conv_even);
+  for (int rb = 0; rb < nrb; rb++) {
+    for (int kb = 0; kb < 8; kb++) {  // (rolled: the unrolled body needs 2.4 KB of stack, the core has 1 280)
+      bfloat16 *x = a + 640 * rb + 64 * kb;
+      bfloat16 *y = kb < 2 ? a + 640 * rb + 64 * (kb + 8) : b + 640 * rb + 64 * (kb - 2);
+      const bfloat16 *cs = t + 1024 * rb + 64 * kb, *sn = cs + 512;  // (cos then sin per rb)
+      const aie::vector<bfloat16, 64> vx = aie::load_v<64>(x), vy = aie::load_v<64>(y);
+      const aie::vector<bfloat16, 64> vc = aie::load_v<64>(cs), vs = aie::load_v<64>(sn);
+      const aie::accum<accfloat, 64> o1 = aie::msc(aie::mul(vx, vc), vy, vs), o2 = aie::mac(aie::mul(vy, vc), vx, vs);
+      aie::store_v(x, o1.template to_vector<bfloat16>());
+      aie::store_v(y, o2.template to_vector<bfloat16>());
+    }
+  }
+}
+{% endif %}
+
 // K_GEMM's RoPE epilogue (role r, the module docstring): the pass's fp32 C tile to bf16 in place (with C_QKN each
 // head RMS-normed: ``{{ p }}_qkn``), its C_NRES residual objects (the tokens' cos | sin, m x 80 bf16) into the C buffer
 // after it, the pairs turned, the tile -> bfp16 panels out. C_ROPE2 (m 16, a head in two passes, A then B: the
@@ -1687,6 +1708,16 @@ __attribute__((noinline, minsize)) void {{ p }}_ext_r({{ p }}_st &s, int32_t *cb
     if ((ws[{{ C_ROPE2 }}] ^= 3) == 2)
       return;
     {{ p }}_qkn2((bfloat16 *)ka, (bfloat16 *)cb, ws, 2);
+{% if dit %}
+    if (ws[{{ C_EPI }}] == {{ E_DIT }}) {  // (the DiT's pairs across the two passes; one table for both)
+      {{ p }}_rope_dit((bfloat16 *)ka, (bfloat16 *)cb, (const bfloat16 *)t, 2);
+      {{ p }}_bfp(ka, ka, 20);
+      {{ p }}_out(s, ka, 1440);
+      {{ p }}_bfp(cb, cb, 20);
+      {{ p }}_out(s, cb, 1440);
+      return;
+    }
+{% endif %}
     {{ p }}_rope((bfloat16 *)ka, (const bfloat16 *)t, 2);
     {{ p }}_rope((bfloat16 *)cb, (const bfloat16 *)(t + 640), 2);
     {{ p }}_bfp(ka, ka, 20);

@@ -45,6 +45,7 @@ class Out(StrEnum):
     ROPE = "rope"
     ROPE2 = "rope2"
     ROPE40 = "rope40"
+    ROPE_DIT = "rope_dit"
     PROD = "prod"
     F32 = "f32"
     ISIG = "isig"
@@ -95,6 +96,8 @@ OUT: dict[Out, OutKind] = {
     Out.ROPE2: OutKind(K.O_ROPE, panels=8, role=Role.R, m=16, res=True, qkn=True, stats=False, conv=False),
     Out.ROPE40: OutKind(K.O_ROPE, panels=8, role=Role.E, epi=K.E_ROPE40, m=16, res=True, qkn=True, stats=False,
                         conv=False),
+    Out.ROPE_DIT: OutKind(K.O_ROPE, panels=8, role=Role.R, epi=K.E_DIT, m=16, res=True, qkn=True, stats=False,
+                          conv=False),
     Out.PROD: OutKind(K.O_GELU, role=Role.D, one_tile=True, stats=False, conv=False),  # (role d's code at GELU's place)
     Out.F32: OutKind(K.O_ROPE, role=Role.E, epi=K.E_F32, m=16, one_tile=True, res=False, stats=False, conv=False),
     Out.ISIG: OutKind(K.O_ROPE, role=Role.E, epi=K.E_GATE, res=False, stats=False, conv=False),
@@ -232,8 +235,8 @@ class Gemm:
         assert self.qkn is None or kind.qkn or out == Out.ROPE, f"out {out}: no norm weights (qkn)"
         if out == Out.DS:
             assert self.conv and self.conv.rc and self.conv.rstep == 2, "out ds: a stride-2 row conv"
-        if out == Out.ROPE2:
-            assert (self.npo or self.N // 320) % 2 == 0 and self.p0 % 2 == 0, "out rope2: passes in pairs"
+        if out in (Out.ROPE2, Out.ROPE_DIT):
+            assert (self.npo or self.N // 320) % 2 == 0 and self.p0 % 2 == 0, f"out {out}: passes in pairs"
         assert not self.packed or out == Out.BF16 and self.N == 320 and self.tsplit == 1 and self.res is None, \
             "packed: bf16 outputs of N 320, one slice, no residual"
         assert self.tsplit in (1, 2, 4) and self.ntile % self.tsplit == 0 and (self.tsplit == 1 or out == Out.BF16), \
@@ -360,7 +363,7 @@ class Gemm:
                     if self.out in (Out.ROPE, Out.ROPE2, Out.ROPE40):  # (the tile's cos | sin: every pass's; rope2:
                         # [A | B] tables)
                         ow = self.nres * D.A_OBJ // 4
-                        tab = {Out.ROPE2: ROPE2_TAB, Out.ROPE40: ROPE40_TAB}.get(self.out, ct)
+                        tab = {Out.ROPE2: ROPE2_TAB, Out.ROPE40: ROPE40_TAB, Out.ROPE_DIT: ROPE2_TAB}.get(self.out, ct)
                         out.append({"addr": self.res + t * tab, "nwords": ow, "dims": contig(ow)})
                     elif self.res is not None:  # (the object (sl npass + P0 + p, t))
                         ow = self.nres * D.A_OBJ // 4
