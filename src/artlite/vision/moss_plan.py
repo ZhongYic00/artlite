@@ -16,6 +16,7 @@ PASS = 64  # (a row tile's passes: 64 rows a column a pass)
 MAX_CHAIN_BDS = 16  # (a GEMM's chained fill: one shim BD per K chunk and block)
 MAX_PASSES = 64  # (a GEMM's BD iterations)
 
+LAYERS = 42  # (the DiT's single-stream blocks)
 D_MODEL, D_PAD = 3072, 3200
 DP = 3200  # (the padded width: the 80-channel block granularity of the streams)
 F_MODEL, F_PAD = 8192, 8240

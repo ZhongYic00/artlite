@@ -49,3 +49,31 @@ def test_the_padding_is_zero_and_the_weights_round_trip() -> None:
     got = tile.astype(np.float32).reshape(16, P.KC)
     assert np.allclose(got, np.asarray(w["qkv"][:16, :P.KC]).astype(mlbf)
                        .astype(np.float32))
+
+
+def test_the_whole_model_s_regions() -> None:
+    """The whole model's image: 42 layers of four weight-bearing projections (the block's qkv / o / gate_up / down) and
+    one shared patch embed — the offsets contiguous (no overlap), the sizes the block's, and the total the arithmetic
+    that separates §42's block figure (the patch embed counted once per block) from the model's (it is shared)."""
+    from artlite.vision import moss_plan as P
+
+    regions = __import__("artlite.vision.moss_image", fromlist=["model_regions"]).model_regions()
+    assert len(regions) == P.LAYERS * 4 + 1 == 169
+    keys = [k for k in regions if k != "patch_embed"]
+    assert keys[0] == "L0.qkv" and keys[-1] == f"L{P.LAYERS - 1}.down"
+    ends = []
+    for k in keys:
+        off, size = regions[k]
+        assert off >= (ends[-1] if ends else 0), k
+        assert off % I.ALIGN == 0
+        ends.append(off + size)
+    total = __import__("artlite.vision.moss_image", fromlist=["model_bytes"]).model_bytes()
+    block = I.MossImage()
+    per = {n: sz for n, (o, sz) in block.regions.items()}
+    want = sum(P.LAYERS * per[n] for n in ("qkv", "o", "gate_up", "down")) + per["patch_embed"]
+    assert total == want
+    # (§42: 232.78 MB a block with the patch embed counted in it; the model shares the embed: 42 * (that - 6.29 MB) + 6.29)
+    assert block.size == 232_783_872
+    assert total == P.LAYERS * (block.size - per["patch_embed"]) + per["patch_embed"] == 9_518_972_928
+    # (the model's bf16 arithmetic: 4.76 B params of a block times 42 plus the embed — the index's 10.16 GB is +6.7%)
+    assert abs(total - 10_164_617_280) / 10_164_617_280 < 0.075

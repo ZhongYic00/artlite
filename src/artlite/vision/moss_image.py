@@ -66,3 +66,26 @@ class MossImage:
             assert p.fits_one_gemm, p.name
             off, size = self.regions[p.name]
             assert off % ALIGN == 0 and size == p.weight_bytes, p.name
+
+
+def model_regions() -> dict[str, tuple[int, int]]:
+    """The whole model's regions: a block's four weight-bearing projections per layer (qkv, o, gate_up, down — the
+    patch embed is shared, one region) then the shared patch embed at the end. The layer-0 region is the block's
+    layout; every layer repeats it region by region (a run of one layer's four regions is a layer's weight stream)."""
+    block = MossImage()
+    out: dict[str, tuple[int, int]] = {}
+    off = 0
+    for layer in range(P.LAYERS):
+        for name in ("qkv", "o", "gate_up", "down"):
+            size = dict(block.regions)[name][1]
+            out[f"L{layer}.{name}"] = (off, size)
+            off = _align(off + size)
+    out["patch_embed"] = (off, dict(block.regions)["patch_embed"][1])
+    return out
+
+
+def model_bytes() -> int:
+    """The whole image's bytes (the last region's end, unpadded)."""
+    regions = model_regions()
+    off, size = regions["patch_embed"]
+    return off + size
