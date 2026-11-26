@@ -118,6 +118,8 @@ def block_a(inp: dict) -> dict:
     qp = head_prep(q, angles_q, adaln.bf(w["qkn"]))
     kp = head_prep(k, angles_k, adaln.bf(w["qkn"]))
     seg["qk_rope"] = qp
+    seg["kp"] = kp
+    seg["v"] = v
     seg["attn"] = attn(qp, kp, v)
     seg["o_gate_res"] = adaln.gate_res(padv(mod[2]), linear(wpad2(w["o"]), seg["attn"]), seg["patch_embed"])
     g2, b2 = adaln.fold(w["n2"], np.zeros(DM), mod[4], mod[3])
@@ -183,28 +185,28 @@ def test_block_chain_pre_attention() -> None:
         cos = float(a[name][:, :DM].ravel() @ ref.ravel() / (np.linalg.norm(a[name][:, :DM]) * np.linalg.norm(ref)))
         print(f"  {name}: rel-L2 {rel:.3e}  cos {cos:.6f}")
         assert rel <= 2e-2 and cos >= 0.999, name
-    # (the attention and everything after it wait for `attn()`'s interface: the prefill operator's prototype)
+    # (everything after the attention waits for `attn()`'s fallback: it is off by cos 0.05 on identical operands)
     for name in ("o_gate_res", "norm2", "ffn_up_situ", "out"):
         rel = rel_native(torch.from_numpy(a[name][:, :DM]), b[name][:, :DM])
-        print(f"  {name}: rel-L2 {rel:.3e}  (pending the attention interface)")
+        print(f"  {name}: rel-L2 {rel:.3e}  (pending the attention fallback)")
 
 
-@pytest.mark.xfail(reason="the host fallback of ``attn()`` differs from torch's softmax attention on the same operands "
-                          "by cos 0.965; the device implementation is the prefill operator, whose prototype is pending")
+@pytest.mark.xfail(reason="``attn()``'s host fallback is structurally wrong: cos 0.053 against torch's attention on the "
+                          "identical operands (bp16-rounded q / k / v). The device implementation is the prefill "
+                          "operator; the fallback is to be aligned before the block's post-attention segments can gate")
 def test_attn_fallback_on_the_same_operands() -> None:
-    """``attn()``'s host fallback against torch on identical operands: cos >= 0.999 (the interface's own contract)."""
+    """``attn()``'s host fallback against torch on the chain's own operands (q / k prepared, v the raw projection):
+    cos >= 0.9999 (the interface's own contract)."""
     inp = inputs()
     a = block_a(inp)
-    q_, k_, v_ = a["qk_rope"], a["qk_rope"], a["attn"] if False else a["qk_rope"]
-    t = lambda z: torch.as_tensor(z[:, :DM], dtype=torch.bfloat16)
-    qq = t(q_).reshape(T_Q, HEADS, HD)
-    kk = t(k_).reshape(T_KV, HEADS, HD)
-    vv = t(v_).reshape(T_KV, HEADS, HD)
+    qp, kp, v = a["qk_rope"], a["kp"], a["v"]
+    t = lambda z: torch.as_tensor(np.asarray(q8(z)[:, :DM], np.float32), dtype=torch.bfloat16)
+    qq, kk, vv = (t(z).reshape(-1, HEADS, HD) for z in (qp, kp, v))
     sc = torch.einsum("thd,shd->hts", qq, kk).float() / np.sqrt(HD)
     p = torch.softmax(sc, -1).to(torch.bfloat16)
-    o = torch.einsum("hts,shd->thd", p, vv).reshape(T_Q, DM)
-    got = attn(a["qk_rope"], a["qk_rope"], a["qk_rope"])[:, :DM]
-    ref = o.float().numpy()
-    cos = float(got.ravel() @ ref.ravel() / (np.linalg.norm(got) * np.linalg.norm(ref)))
-    print(f"  attn fallback: cos {cos:.6f}")
-    assert cos >= 0.999
+    o = torch.einsum("hts,shd->thd", p, vv).reshape(T_Q, DM).float().numpy()
+    got = attn(qp, kp, v)[:, :DM]
+    cos = float(got.ravel() @ o.ravel() / (np.linalg.norm(got) * np.linalg.norm(o)))
+    rel = rel_native(torch.from_numpy(got), torch.from_numpy(o))
+    print(f"  attn fallback: cos {cos:.6f} rel-L2 {rel:.3e}")
+    assert cos >= 0.9999
