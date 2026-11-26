@@ -18,7 +18,7 @@ from artlite.vision import core as K
 from artlite.vision import design as D
 from artlite.vision import layout as L
 from artlite.vision.device import VisionDevice
-from artlite.vision.ops import Apply, Gemm, Out
+from artlite.vision.ops import ROPE2_TAB, Apply, Gemm, Out
 from artlite.vision.seq import ColOps, MemTask
 
 from ..numerics import rel_native
@@ -177,3 +177,60 @@ def test_rope_dit_command_carries_its_head_weights() -> None:
     from ml_dtypes import bfloat16 as mlbf
     want = np.ones(160, np.float32).astype(mlbf).view(np.uint8)
     assert np.array_equal(cmd[4 * K.C_QKW:4 * K.C_QKW + want.size], want)
+
+
+def test_dit_rope_dit(dit_npu: VisionDevice) -> None:
+    """``Gemm(out="rope_dit")``: the DiT's head of 160 (a real 128 and 32 pads) whose 64 pairs (k, k + 64) turn inside it,
+    the per-head RMSNorm over the 128 first, at m 16 and a head a core row (two passes): within 1.2e-2 of torch on the
+    bfp16-rounded operands (the panels are bfp16, as rope2's own test)."""
+    torch.manual_seed(31)
+    m, nt, K, N = 16, 1, 768, 640
+    T = m * nt
+    lay = np.arange(160)
+    lay[128:] = -1
+    pads = torch.from_numpy(lay < 0)
+    x = torch.randn(COLS * T, K)
+    w = torch.randn(N, K) / K ** 0.5
+    w.reshape(N // 160, 160, K)[:, pads] = 0
+    nw = (1 + 0.3 * torch.randn(160)) * ~pads
+    ang = torch.rand(COLS * T, 64) * 20
+    cos = torch.cos(ang).bfloat16().float()
+    sin = torch.sin(ang).bfloat16().float()
+    from ml_dtypes import bfloat16 as mlbf
+
+    def bf(a: torch.Tensor) -> np.ndarray:
+        return np.asarray(a.numpy(), np.float32).astype(mlbf).view(np.uint8)
+
+    X, RES = 0, K // 8 * T // 8 * L.PANEL
+    Y = RES + ROPE2_TAB + D.A_OBJ
+    ybytes = N // 8 * T // 8 * L.PANEL
+    tabs = []
+    for c in range(COLS):
+        t = np.zeros((nt, ROPE2_TAB), np.uint8)
+        for rb in range(m // 8):  # (per row block cos 1024 bytes then sin 1024: [kb][8 tokens][8 ch] blocks)
+            o = rb * 2048
+            blk = slice(c * T + 8 * rb, c * T + 8 * rb + 8)
+            t[0, o:o + 1024] = bf(cos[blk].reshape(8, 8, 8).permute(1, 0, 2).reshape(-1))
+            t[0, o + 1024:o + 2048] = bf(sin[blk].reshape(8, 8, 8).permute(1, 0, 2).reshape(-1))
+        tabs.append(t.reshape(-1))
+    s = dit_npu.seq()
+    s.op(merge(fills(dit_npu, "x", [L.panels(x[c * T:(c + 1) * T].numpy()) for c in range(COLS)], X),
+               fills(dit_npu, "r", tabs, RES)), {})
+    g = Gemm(m=m, ntile=1, K=K, N=N, x=X, y=Y, res=RES, out="rope_dit", qkn=nw.numpy(), qkn_n=128, qkn_eps=1e-5,
+             p0=0, npo=2)
+    s.op({c: g.col_ops() for c in range(COLS)}, gemm_rows(dit_npu, "w", g, w, None))
+    dit_npu.alloc("y", COLS * ybytes)
+    s.op({c: ColOps(drains=[MemTask([{"addr": Y, "nwords": ybytes // 4}],
+                                 ddr=(dit_npu.address("y", c * ybytes), ybytes, None))]) for c in range(COLS)}, {})
+    dit_npu.run(dit_npu.transaction(s))
+    yb = dit_npu.read("y", COLS * ybytes).reshape(COLS, ybytes)
+    y = torch.cat([torch.from_numpy(L.from_panels(yb[c], T, N)) for c in range(COLS)])
+    c0 = (q(x) @ q(w).T).bfloat16().float().reshape(-1, N // 160, 160)
+    c0 = c0 / torch.sqrt((c0 * c0).sum(-1, keepdim=True) / 128 + 1e-5) * nw.bfloat16().float()
+    ref = c0.clone()
+    first, second = c0[..., :64], c0[..., 64:128]
+    ref[..., :64] = first * cos[:, None, :] - second * sin[:, None, :]
+    ref[..., 64:128] = second * cos[:, None, :] + first * sin[:, None, :]
+    rel = rel_native(y, ref.reshape(-1, N))
+    print(f"  rope_dit: rel-L2 {rel:.3e}  pads {float(y.reshape(-1, N // 160, 160)[..., pads].abs().max()):.3e}")
+    assert rel < 1.2e-2

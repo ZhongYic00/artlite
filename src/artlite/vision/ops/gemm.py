@@ -215,8 +215,9 @@ class Gemm:
         # the second, the longer)
         if self.conv is None:
             check_memtile(self.x, walk * 8 * self.x_np * L.PANEL, "a GEMM's A objects' walk")
-        nres_obj = 1 if self.out == Out.ROPE else self.ntile if self.out in (Out.ROPE2, Out.ROPE40) else \
-            self.N // 80 * self.ntile  # (the residual's C-tile objects)
+        nres_obj = 1 if self.out == Out.ROPE else self.ntile if self.out in (Out.ROPE2, Out.ROPE40,
+                                                                                 Out.ROPE_DIT) else \
+            self.N // 80 * self.ntile  # (the residual's C-tile objects: the RoPE kinds' tables instead)
         if self.res is not None:
             check_memtile(self.res, (nres_obj - 1) * ct + self.nres * D.A_OBJ, "a GEMM's residual objects")
         assert self.stats != Stats.GN or self.gsize, "a GroupNorm's group size"
@@ -360,7 +361,7 @@ class Gemm:
                             out.append({"addr": self.x + t * TP * 4, "nwords": n,
                                         "dims": [(36, 1), (8, XN * 18), (m // 16, 36), (0, 8 * XN * 18)],
                                         **({"iteration": (TP, self.nt)} if it else {})})
-                    if self.out in (Out.ROPE, Out.ROPE2, Out.ROPE40):  # (the tile's cos | sin: every pass's; rope2:
+                    if self.out in (Out.ROPE, Out.ROPE2, Out.ROPE40, Out.ROPE_DIT):  # (the tile's cos | sin: every pass's; rope2:
                         # [A | B] tables)
                         ow = self.nres * D.A_OBJ // 4
                         tab = {Out.ROPE2: ROPE2_TAB, Out.ROPE40: ROPE40_TAB, Out.ROPE_DIT: ROPE2_TAB}.get(self.out, ct)
