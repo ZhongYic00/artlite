@@ -80,10 +80,8 @@ def test_gate_takes_no_b_stream_slot() -> None:
 def test_gate_refusals() -> None:
     """A gate needs a bf16 output with a residual, one channel slice, one value per output channel, and no bias beside
     it (both take the command's bias area)."""
-    with pytest.raises(AssertionError, match="a gate: bf16 with a residual"):
+    with pytest.raises(AssertionError, match="a gate: a bf16 output"):
         Gemm(m=64, ntile=1, K=640, N=320, x=0x4000, y=0x20000, res=0x30000, out=Out.BFP16, gate=np.ones(320))
-    with pytest.raises(AssertionError, match="a gate: bf16 with a residual"):
-        Gemm(m=64, ntile=1, K=640, N=320, x=0x4000, y=0x20000, out=Out.BF16, gate=np.ones(320))
     with pytest.raises(AssertionError, match="a gate: one per output channel"):
         gemm(gate=np.ones(640))
     with pytest.raises(AssertionError, match="a gate fills the bias area"):

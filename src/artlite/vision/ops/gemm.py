@@ -136,8 +136,8 @@ class Gemm:
     channels) for the (r % tsplit)-th of tsplit parts of the tiles (``tiles``).
 
     gate: a per-output-channel multiplier of the pass's output (bf16, N of them, a DiT's AdaLN gate, ``ops.adaln``): the
-    fp32 C tile times it before the residual add (``core``'s ``_gate_f``), the command's bias area carrying it (a gate
-    and a bias do not share an op; out "bf16" with res only, one channel slice).
+    fp32 C tile times it before the residual add (``core``'s ``_gres``), the command's bias area carrying it (a gate
+    and a bias do not share an op; out "bf16", one channel slice; no residual: the epilogue adds zeros).
     hilo: the weights as two bfp16 parts, hi = bfp16(w) and lo = bfp16(w - hi) (about bf16's precision): K doubled, per
     pass the hi k-tiles, then the lo ones on the A panels walked again (twice the MACs and weight bytes). packed (bf16,
     N 320): row r's block of tile t at y + r ``packed_block`` + t m 160 (the C tiles without their chunks' padding: a
@@ -239,7 +239,7 @@ class Gemm:
         assert self.tsplit in (1, 2, 4) and self.ntile % self.tsplit == 0 and (self.tsplit == 1 or out == Out.BF16), \
             f"tsplit {self.tsplit} of {self.ntile} tiles"
         if self.gate is not None:
-            assert out == Out.BF16 and self.res is not None and self.tsplit == 1, "a gate: bf16 with a residual"
+            assert out == Out.BF16 and self.tsplit == 1, "a gate: a bf16 output, one channel slice"
             assert np.shape(self.gate) == (self.N,) and not self.packed, "a gate: one per output channel"
 
     @property
