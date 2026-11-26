@@ -278,7 +278,7 @@ class Gemm:
         if kind.epi:
             cmd.set([K.C_EPI], [kind.epi])
         if self.qkn is not None:
-            two, r40 = self.out == Out.ROPE2, self.out == Out.ROPE40
+            two, r40 = self.out in (Out.ROPE2, Out.ROPE_DIT), self.out == Out.ROPE40
             cmd.set([K.C_QKN, K.C_INVN, K.C_EPS, K.C_ROPE2], (not (two or r40), f32(1.0 / self.qkn_n), f32(self.qkn_eps), two))
             w = np.asarray(self.qkn, np.float32).reshape(160 if two else 80).astype(bfloat16)
             cmd.at(K.C_QKW, w.view(np.int32))

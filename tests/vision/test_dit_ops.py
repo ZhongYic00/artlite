@@ -167,3 +167,13 @@ def test_dit_wide_norm(dit_npu: VisionDevice) -> None:
           f"rms_used/full {ratio:.4f}")
     assert ratio == pytest.approx(1.0, abs=1e-3)  # (the record spans the whole width, across the parts)
     assert rel <= 9e-3  # (the C tiles and the apply's output are bf16: the shared test's own gate)  # (the C tiles and the apply's output are bf16: the shared test's own gate)
+
+
+def test_rope_dit_command_carries_its_head_weights() -> None:
+    """`Out.ROPE_DIT`'s command carries a head's 160 norm weights (the two-pass form of `rope2`'s, not the 80 of a one-
+    pass epsilogue): the whole 160 bf16 at `C_QKW`."""
+    g = Gemm(m=16, ntile=1, K=320, N=640, x=0, y=0x20000, res=0x1000, out=Out.ROPE_DIT, qkn=np.ones(160, np.float32))
+    cmd = g.command(None, 0)
+    from ml_dtypes import bfloat16 as mlbf
+    want = np.ones(160, np.float32).astype(mlbf).view(np.uint8)
+    assert np.array_equal(cmd[4 * K.C_QKW:4 * K.C_QKW + want.size], want)
