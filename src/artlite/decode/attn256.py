@@ -196,7 +196,7 @@ GATES = MAIN_STATE.kind("attn256 gates", exclusive_with=(TOK_STATE, STATES_STATE
 MG_Q, MG_I, MG_S, MG_QR, MG_NO, MG_E, MG_SI = GATES.words("MG_Q MG_I MG_S MG_QR MG_NO MG_E MG_SI", at=56)
 # M_SPLIT, bits 1:0: the chain divides the cache (0: each column over all of it), a round's chains do; bit 2 (a round):
 # its KV head; bit 3: no records (a round's other chain)
-SPLIT_CHAIN, SPLIT_ROUND, SPLIT_KV, SPLIT_NOREC = 1, 2, 4, 8
+SPLIT_CHAIN, SPLIT_ROUND, SPLIT_HEADS, SPLIT_KV, SPLIT_NOREC = 1, 2, 3, 4, 8  # (SPLIT_HEADS: a column's heads, the round in bits 2, 3)
 
 
 # state words of the attention core (the first ones are trip counts of its program). A_NOBJ: the A objects before the
@@ -233,7 +233,7 @@ A_WM = WIN.block("A_WM", 4)
 A_WL = WIN.block("A_WL", 2)
 A_WH = WIN.word("A_WH")
 # A_ROLE: a chain's first core (its K records), its last (V panels, rows), between
-ROLE_K, ROLE_V, ROLE_O = _A.values("ROLE_K ROLE_V ROLE_O", of="role")
+ROLE_K, ROLE_V, ROLE_O, ROLE_H = _A.values("ROLE_K ROLE_V ROLE_O ROLE_H", of="role")
 
 
 def consts() -> dict[str, int]:
@@ -289,14 +289,17 @@ class AttnShape:
     slots of a sub-step and their query-row sets, the cache's capacity, the workspace and its regions in the main core's
     memory."""
 
-    def __init__(self, cfg: AttnConfig, max_positions: int, *, c_len: int = 64, a_bytes: int = OBJ_BYTES, xpay: int = 4096,
-                 slots: int = SLOTS, spec: AttnSpec = QWEN, passes: int = 1, core_gates: bool = False):
+    def __init__(self, cfg: AttnConfig, max_positions: int, *, c_len: int = 64, a_bytes: int = OBJ_BYTES,
+                 a_obj: int | None = None, xpay: int = 4096, slots: int = SLOTS, spec: AttnSpec = QWEN,
+                 passes: int = 1, core_gates: bool = False):
         """slots: a step's slots at most (a design of 8: ``one``); spec: the model's attention (``AttnSpec``: its head_dim
         and rotated pairs, the spec's own shapes); passes: (one pass) a step's passes at most (the sequences whose slots
         a step may hold: module docstring); core_gates: a dense model's gates in the attention core all the same (its
         sub-steps of fewer slots: the main core's program memory for other code, a PARO checkpoint's rotations). a_bytes:
         the cache's objects (``xpay``: the X object's bytes): ``rec.pg(a_bytes)`` must be 32 (4 records per group: the
-        K objects' pairs)."""
+        K objects' pairs). a_obj: the A stream's objects (a weight tile's bytes, ``decode.design``'s ``tile_bytes``):
+        the core holds two of them whatever a cache object's payload is (the cache and a tile share the stream); a_bytes
+        by default (a design whose tiles are cache objects: the qwen35 models')."""
         self.hd, self.rot = spec.hd, spec.rot
         self.nd = self.hd // 8  # (d-blocks per record part)
         self.rec = Records(self.hd, 1)
@@ -304,35 +307,57 @@ class AttnShape:
         assert cfg.head_dim == self.hd and cfg.rope_dims == 2 * self.rot and cfg.num_attention_heads % COLS == 0
         self.one = slots == 8  # (module docstring "One pass")
         self.spec = spec
-        assert spec == QWEN or self.one, spec
+        # (a model of its own head_dim and rotations, four slots: the sub-step path is a spec's too, not the default
+        # spec's alone (the one-pass path is the 8-slot designs')
+        assert self.one or spec is not None, spec
         assert spec.gate in ("dim", "head") and (spec.window == 0 or spec.window % 8 == 0), spec
         self.smax = slots if self.one else SLOTS
         self.kvh = cfg.num_key_value_heads
-        assert COLS % self.kvh == 0 and COLS // self.kvh >= 2 and 2 * self.hd * self.kvh <= xpay
-        self.nph = COLS // self.kvh
+        # (a chain: NPH columns per KV head. A model of more KV heads than columns (MOSS-Image's MHA-24: 24 heads, 8
+        # columns) has HPC = KV heads / COLS of them a column and a chain of one column: each column's heads run in
+        # HPC rounds (``SPLIT_HEADS``), RQC = QC / HPC of its query heads a round; a round's K, V object and its
+        # cache's A stream are that one head's (a column's heads at ``h * head_bytes`` of its KV buffer)
+        if self.kvh <= COLS:
+            assert COLS % self.kvh == 0 and COLS // self.kvh >= 2
+            self.nph, self.hpc = COLS // self.kvh, 1
+        else:
+            assert self.kvh % COLS == 0 and cfg.num_attention_heads == self.kvh, "more KV heads than columns: MHA"
+            self.nph, self.hpc = 1, self.kvh // COLS
+            assert 1 <= self.hpc <= 4, self.hpc
         self.qc = cfg.num_attention_heads // COLS
+        self.rqc = self.qc // self.hpc  # (query heads a round; a chain's: its columns')
+        assert self.qc == self.hpc * self.rqc and 1 <= self.rqc <= 4, (self.qc, self.hpc)
+        # (the raw K, V object of a slot: the round's RQC heads (a chain's: all its KV heads))
+        self.rawkv_h = self.kvh if self.hpc == 1 else self.rqc
         assert 1 <= self.qc <= 4 and 2 * 2 * self.qc * self.hd <= xpay and \
-            4 * (2 * self.hd + 2 * self.rot * self.smax) <= xpay
+            4 * (2 * self.hd + 2 * self.rot * self.smax) <= xpay and 4 * self.hd * self.rawkv_h <= xpay
         assert self.rec.pg(a_bytes) == POS_PER_GROUP
-        self.a_bytes = a_bytes
+        self.a_bytes, self.a_obj = a_bytes, a_bytes if a_obj is None else a_obj
+        # (the tail object holds the open record's V rows; the V pair and P panels it is encoded into are the core's (the
+        # second octet's Q panels and its P panels: the assert below), so a cache object as small as a hd-128 record's
+        # rows fits its cache)
+        assert self.rows_b <= self.a_bytes and 2 * self.rec_v <= 2 * PANEL_BYTES * self.nd, (self.rows_b, self.a_bytes)
         # (a sub-step's slots: as many as the core holds the chain's query rows for; then a step takes up to u
         # sub-steps, one more where its slots cross a group. A dense model's main core has the program memory to apply
         # the gates: then the core takes more rows)
         self.sub1 = slots if self.one else min(SLOTS, (MAX_ROWS if cfg.moe or core_gates else MAX_ROWS_G)
-                                               // (self.nph * self.qc))
+                                               // (self.nph * self.rqc))
         assert self.sub1 >= 1
         # (more slots than a chain of 4 holds: two rounds, one per KV head, of both chains, each with half its heads; the
         # first chain's shims read the round's cache for the column 4 away too)
         self.rounds = not self.one and self.nph == 4 and self.kvh == 2 and self.sub1 < SLOTS
         self.a_bcast = tuple((c, c + 4) for c in range(COLS // 2)) if self.rounds else ()
         self.sub = SLOTS if self.rounds else self.sub1
-        # (a step's sub-steps at most, a round each: one more where a sub-step of more slots than sub1 runs in two)
+        # (a step's sub-steps at most, a round each: one more where a sub-step of more slots than sub1 runs in two; a
+        # column's HPC heads are HPC rounds of each sub-step)
         assert passes == 1 or (self.one and passes <= slots), (passes, slots)
-        self.u = passes if self.one else -(-(slots - 1) // self.sub) + 1 + self.rounds
-        self.rows = 8 * self.qc if self.one else self.sub1 * self.nph * self.qc  # (a sub-step's query rows at most)
+        self.u = (passes if self.one else -(-(slots - 1) // self.sub) + 1 + self.rounds) * self.hpc
+        self.rows = 8 * self.qc if self.one else self.sub1 * self.nph * self.rqc  # (a round's query rows at most)
         self.main_gates = self.one or self.rows > MAX_ROWS
         assert not (self.rounds and self.main_gates)  # (``_MAIN_SRC``: a chain's last column gates o)
-        self.octets = -(-self.rows // 8)
+        # (an octet's two sets of four rows: the kernel's smallest pass is two octets (rows past a sub-step's own are
+        # zero and masked; ``qk`` reads the second octet's Q panels whole), so a round of fewer than 9 rows pads to 2)
+        self.octets = max(-(-self.rows // 8), 2) if self.hpc > 1 else -(-self.rows // 8)
         self.sets = 2 * self.octets
         self.po = PO
         self.ps = rup(self.po * self.octets, 64)  # (a group's P panels: a panel stream starts 64-byte aligned)
@@ -355,7 +380,7 @@ class AttnShape:
         own = [("st", 4 * st), y, ("ml", 4 * 64 * self.sets), ("sc", 4 * 128 * self.sets),
                ("pp", self.ps)]
         self.gate_tab = not self.one and not self.main_gates  # (the sigmoid's table in the core's L1)
-        fixed = 2 * self.a_bytes + XB + 2 * self.r_bytes + 64 + STACK + (SIGMOID.table_words().nbytes if self.gate_tab else 0)
+        fixed = 2 * self.a_obj + XB + 2 * self.r_bytes + 64 + STACK + (SIGMOID.table_words().nbytes if self.gate_tab else 0)
         self.ext_w, self.ext_x = (EXT_W8, EXT_X8) if self.one else (EXT_W, EXT_X)
         free = {"mw": self.ext_w, "mx": self.ext_x}
         self.ext: dict[str, Addr] = {}
@@ -375,7 +400,6 @@ class AttnShape:
             pan = PANEL_BYTES * self.nd
             own += [("qa0", min(self.qc, 2) * pan), ("qa1", pan)] if self.qc > 2 else [("qa0", self.qc * pan)]
             own.append(("kn", self.rec_k))
-            assert self.rows_b + 2 * self.rec_v + PANEL_BYTES * self.qc <= self.a_bytes  # (tobj: past a tail's rows its V pair, the P panels)
         else:
             own.append(("kb", max(9 * self.nd * self.smax, self.rec_v)))  # (the slots' K blocks; aemit: a record's V panels)
             qa = [(f"qa{o}", 2 * PANEL_BYTES * self.nd) for o in range(self.octets)]
@@ -412,23 +436,34 @@ class AttnShape:
         return out
 
     def role(self, c: int) -> int:
-        """Column c's role in its KV head's chain (``ROLE_K``: its first, ``ROLE_V``: its last, ``ROLE_O``)."""
+        """Column c's role in its KV head's chain (``ROLE_K``: its first, ``ROLE_V``: its last, ``ROLE_O``); a
+        heads-per-column design's (``hpc``): ``ROLE_H``, the round's head's K records and V panels and rows."""
+        if self.hpc > 1:
+            return ROLE_H
         k = c % self.nph
         return ROLE_K if k == 0 else ROLE_V if k == self.nph - 1 else ROLE_O
 
     def n_rel(self, c: int, split: int, n: int) -> int:
         """R objects of a sub-step of n slots of column c: o (split: the chain's last column's of the chain's heads, a
         round's: of its half of them), then two records (the chain's first column K records, its last one V panels and
-        rows; a round: the KV head's own chain)."""
-        role = ROLE_O if split & SPLIT_NOREC else self.role(c)
+        rows; a round: the KV head's own chain; heads a column: the round's head's both)."""
+        role = ROLE_O if (split & 3 != SPLIT_HEADS and split & SPLIT_NOREC) else self.role(c)
         last = c % self.nph == self.nph - 1
-        if split & 3 == SPLIT_ROUND:
+        if split & 3 == SPLIT_HEADS:
+            no = self.nd_chunks * n * self.rqc
+        elif split & 3 == SPLIT_ROUND:
             no = 4 * n * 2 * self.qc * last
         else:
             no = 32 * self.qc if self.one else 4 * n * ((self.nph * self.qc if last else 0) if split else self.qc)
         nr = self.records(n)
         k = self.rec_k if self.one else 2 * self.rec_k  # (one pass: a K record; sub-steps: its pair)
-        return no + {ROLE_K: nr * k, ROLE_V: nr * (self.rec_v + self.rows_b), ROLE_O: 0}[role] // (2 * self.c_len)
+        return no + {ROLE_K: nr * k, ROLE_V: nr * (self.rec_v + self.rows_b),
+                     ROLE_H: nr * (k + self.rec_v + self.rows_b), ROLE_O: 0}[role] // (2 * self.c_len)
+
+    @property
+    def nd_chunks(self) -> int:
+        """R objects an o of a slot and a head takes (a C object holds an R object's 64 values: one a d-block)."""
+        return self.hd // self.c_len
 
     @staticmethod
     def splits(g: int) -> bool:
@@ -443,13 +478,19 @@ class AttnShape:
 
     def split_of(self, g: int, n: int) -> tuple[int, ...]:
         """The splits of a sub-step of n slots in group g, a round each: 0, SPLIT_CHAIN, or more slots than a chain
-        holds: ``SPLIT_ROUND`` of KV head 0, then 1 (M_SPLIT's bits less the no-records one: ``round_word``)."""
+        holds: ``SPLIT_ROUND`` of KV head 0, then 1 (M_SPLIT's bits less the no-records one: ``round_word``). Heads per
+        column (:``hpc``): a sub-step is its column's HPC rounds, whatever the group (``SPLIT_HEADS``, its head in the
+        split's bits 2, 3)."""
+        if self.hpc > 1:
+            return tuple(SPLIT_HEADS | (r << 2) for r in range(self.hpc))
         if not self.splits(g):
             return (0,)
         return (SPLIT_ROUND, SPLIT_ROUND | SPLIT_KV) if n > self.sub1 else (SPLIT_CHAIN,)
 
     def round_word(self, split: int, c: int) -> int:
         """Column c's M_SPLIT of a sub-step's split: a round's no-records bit where c's chain is not the KV head's."""
+        if split & 3 == SPLIT_HEADS:
+            return split
         return split | (SPLIT_NOREC if split & 3 == SPLIT_ROUND and c // self.nph != (split & SPLIT_KV) >> 2 else 0)
 
     def bounds(self, g: int) -> list[int]:
@@ -468,14 +509,17 @@ class AttnShape:
     def render(self, p: str, *, tail: int, nx_per_norm: int, packed8: bool = False) -> str:
         """nx_per_norm: the design's input objects per norm-weight object; packed8: the main core's inputs packed in a design of
         8 slots (``decode.protocol.M_SP``)."""
-        v = dict(p=p, a=Attr(self.workspace()), at=self.at(tail), QC=self.qc, NPH=self.nph, SETS=self.sets, NO=self.octets, SMAX=self.smax,
+        v = dict(p=p, a=Attr(self.workspace()), at=self.at(tail), QC=self.qc, RQC=self.rqc, HPC=self.hpc, NPH=self.nph,
+                 SETS=self.sets, NO=self.octets, SMAX=self.smax,
                  HD=self.hd, ND=self.nd, ROT=self.rot, HOLD=HOLD, PS=self.ps, PO=self.po,
                  REC_K=self.rec_k, REC_V=self.rec_v, ROWS_B=self.rows_b, eps=repr(self.eps),
-                 C_LEN=self.c_len, META=META, NX_PER_NORM=nx_per_norm, OBJ=self.a_bytes, PAIR_K=2 * self.rec_k, NO_OBJ=32 * self.qc,
+                 C_LEN=self.c_len, META=META, NX_PER_NORM=nx_per_norm, OBJ=self.a_bytes, A_OBJ=self.a_obj,
+                 PAIR_K=2 * self.rec_k, NO_OBJ=self.nd * self.qc, ND_CHUNKS=self.nd_chunks,
                  GATE_MAIN=self.main_gates, PACKED8=packed8, ROUNDS=self.rounds, NORMS=self.spec.norms,
                  GATE_HEAD=self.spec.gate == "head", WINDOW=self.spec.window, BRANCH=self.spec.branch,
                  KIND_SWA=KIND_SWA, LOG2E16=repr(float(np.float32(math.log2(math.e) / 16))),
-                 SPLIT_ROUND=SPLIT_ROUND, SPLIT_NOREC=SPLIT_NOREC,
+                 SPLIT_ROUND=SPLIT_ROUND, SPLIT_HEADS=SPLIT_HEADS, SPLIT_NOREC=SPLIT_NOREC,
+                 HEADS=self.hpc > 1,
                  **consts())
         if self.one:
             return _ONE.render(**v) + _MAIN_ONE.render(**v)
