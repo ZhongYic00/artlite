@@ -67,8 +67,13 @@ def resolve(op: Any, workers: list[Any], streams: tuple[list, list, list], rows:
     a_prods = [a_l3[row].prod(tile=Tile(2 * row, 0)) for row in range(rows)]
     b_prods = [b_l3[c].prod(tile=Tile(c, 0)) for c in range(COLS)]
     c_conses = [c_l3[c].cons(tile=Tile(c, 0)) for c in range(COLS)]
-    sequence = op._sequence(a_prods, b_prods, c_conses, rows)
-    rt = Runtime(sequence, [A_ty, W_ty, C_ty, [a_prods, b_prods, c_conses]])
+    if getattr(op, "gate", False):  # (a gated GEMM: the gate's object rides the B channel (``op._sequence``))
+        G_ty = np.ndarray[(op.gate_n,), np.dtype[bfloat16]]
+        sequence = op._sequence(a_prods, b_prods, c_conses, rows, gate=True)
+        rt = Runtime(sequence, [A_ty, W_ty, C_ty, G_ty, [a_prods, b_prods, c_conses]])
+    else:
+        sequence = op._sequence(a_prods, b_prods, c_conses, rows)
+        rt = Runtime(sequence, [A_ty, W_ty, C_ty, [a_prods, b_prods, c_conses]])
     return Program(NPU2(), rt, workers=workers).resolve_program()
 
 
