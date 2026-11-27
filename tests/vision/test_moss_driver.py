@@ -22,7 +22,7 @@ def test_the_block_s_four_weight_bearing_arguments() -> None:
     assert [a.name for a in args] == ["qkv", "o", "gate_up", "down"]
     for a in args:
         a.check(total, 4 * 512 * P.DP * 2)
-    assert all(a.w_bytes == P.QKV.weight_bytes for a in args[:1])  # (the qkv's region: its padded bytes)
+    assert all(a.w_bytes == P.QKV.weight_bytes * 9 // 16 for a in args[:1])  # (the region: the image packs 9/16)
 
 
 def test_the_norms_attention_and_the_stream() -> None:

@@ -11,7 +11,7 @@ from dataclasses import dataclass
 
 COLS = 8  # (the array's columns)
 KC = 1024  # (a K chunk: the Llama / Qwen images' kc)
-ROWT = 16  # (a BFP16 row tile)
+ROWT = 8  # (a BFP16 row tile: the format's fixed_rows)
 PASS = 64  # (a row tile's passes: 64 rows a column a pass)
 MAX_CHAIN_BDS = 16  # (a GEMM's chained fill: one shim BD per K chunk and block)
 MAX_PASSES = 64  # (a GEMM's BD iterations)

@@ -12,11 +12,11 @@ byte totals can be asserted without a 10 GB download.
 """
 
 import numpy as np
-from ml_dtypes import bfloat16 as mlbf
 
+from ..operators import bfp16
 from . import moss_plan as P
 
-TILE_BYTES = 16 * P.KC * 2  # (a BFP16 tile: 16 rows of a K chunk)
+TILE_BYTES = 8 * P.KC * 9 // 16 * 2  # (a BFP16 tile: 8 rows of a K chunk, packed: 4 608 bf16 = 9 216 B)
 ALIGN = 4096  # (a region's start: a page's granularity, the MEMTILE / DMA's comfort)
 
 
@@ -32,7 +32,7 @@ class MossImage:
         self.regions = {}
         off = 0
         for p in self.projections:
-            size = p.weight_bytes
+            size = p.weight_bytes * 9 // 16  # (the image packs a tile's values at 9/16: 4 608 bf16 elements = 9 216 B)
             self.regions[p.name] = (off, size)
             off = _align(off + size)
         self.size = off
@@ -50,13 +50,12 @@ class MossImage:
             img = np.zeros((p.n_padded, p.k_padded), np.float32)
             img[:p.N, :p.K] = w
             for c in range(P.COLS):
-                col = np.asarray(img[c * p.n_per_col:(c + 1) * p.n_per_col]).astype(mlbf)
-                cb = col.view(np.uint8)
                 for rt in range(p.row_tiles):
-                    rows = cb[16 * rt:16 * rt + 16]
                     for kc in range(p.k_chunks):
-                        # (cb is the byte view: a K chunk is KC bf16 columns = 2 KC bytes)
-                        out += np.ascontiguousarray(rows[:, 2 * kc * P.KC:2 * (kc + 1) * P.KC]).tobytes()
+                        # (the tile's values as bfp16 panels: 4 608 elements = 9 216 B, the image's object)
+                        tile = img[c * p.n_per_col + 8 * rt:c * p.n_per_col + 8 * rt + 8,
+                                   kc * P.KC:(kc + 1) * P.KC]
+                        out += np.asarray(bfp16.to_panels(tile)).tobytes()
             out += b"\x00" * (_align(len(out)) - len(out))
         return bytes(out)
 
@@ -65,7 +64,7 @@ class MossImage:
         for p in self.projections:
             assert p.fits_one_gemm, p.name
             off, size = self.regions[p.name]
-            assert off % ALIGN == 0 and size == p.weight_bytes, p.name
+            assert off % ALIGN == 0 and size == p.weight_bytes * 9 // 16, p.name
 
 
 def model_regions() -> dict[str, tuple[int, int]]:
