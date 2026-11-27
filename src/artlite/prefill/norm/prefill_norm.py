@@ -35,7 +35,8 @@ class PrefillNormOperator(ArtcOperator):
 
     def __init__(self, *, T: int, add: bool = True, E: int = 2048, eps: float = 1e-5, d_pitch: int = 0,
                  cols: int = COLS, deltas: int = 1, d_stride: int = 0, lo: bool = False, pre: bool = False,
-                 out_pitch: int = 0, out_col: int = 0, raw: bool = False, bf16: bool = False):
+                 out_pitch: int = 0, out_col: int = 0, raw: bool = False, bf16: bool = False,
+                 shift: bool = False):
         """cols: cores (one per column) taking the token groups in turn: few for short prompts, where the
         op's reconfiguration costs more than its work. deltas = 2 (replay mode): x += d + d2 (a projection in two
         K parts: summed in fp32, rounded once), both at d_pitch, d2 ``d_stride`` elements after d
@@ -68,6 +69,8 @@ class PrefillNormOperator(ArtcOperator):
         assert not lo or not (self.hold or (self.replay and (add or pre))), "lo panels: the plain design, or the replay's alone"
         self.pre, self.raw, self.bf16 = pre, raw, bf16
         assert not (bf16 and lo), "bf16 blocks: no lo panels"
+        self.shift = shift
+        assert not (shift and (lo or raw)), "shift: the plain design"
         assert not raw or not (add or pre or lo), "raw: x's own panels"
         self.out_pitch, self.out_col = out_pitch or E, out_col
         assert not pre or not add, "pre: a norm without a delta"
