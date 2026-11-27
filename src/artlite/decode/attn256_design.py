@@ -81,6 +81,8 @@ class Attn256DecodeOperator(DecodeOverlayOperator):
         tok_ty = np.ndarray[(16,), i32]
         k_aemit = Kernel(f"{p}_aemit", "kernel.o", [aws_ty, s.r_ty])
 
+        hold = attn.hold  # (the A objects the sub-step's group holds for its records: one where a group is packed)
+
         def attn_fn(a_f, x_f, r_f, t_in, t_out, abegin, anb, aq, aqpan, akv, aobj, asoft, aend, aemit, ws, pw, mws, mxs,
                     col, tabs):
             # t_in, t_out: the tokens from the west and to the east neighbour of the chain (none at its ends), every
@@ -121,13 +123,19 @@ class Attn256DecodeOperator(DecodeOverlayOperator):
                         aobj(a, ws)
                         a_f.release(1)
                         asoft(ws)  # (a group's softmax after its K objects)
-                    h = a_f.acquire(AT.HOLD)  # (the last two: held until the emission, which reads records from them)
-                    aobj(h[0], ws)
-                    if not attn.one:
-                        asoft(ws)
-                    aobj(h[1], ws)
-                    if not attn.one:
-                        asoft(ws)
+                    if hold > 1:  # (the last objects: held until the emission, which reads records from them)
+                        h = a_f.acquire(hold)
+                        aobj(h[0], ws)
+                        if not attn.one:
+                            asoft(ws)
+                        aobj(h[1], ws)
+                        if not attn.one:
+                            asoft(ws)
+                    else:  # (a packed group: one object, its K half and its V half)
+                        h = a_f.acquire(hold)
+                        aobj(h, ws)
+                        if not attn.one:
+                            asoft(ws)
                     if t_in:
                         t_in[0].acquire(1)
                         aend(ws, pw)
@@ -143,7 +151,7 @@ class Attn256DecodeOperator(DecodeOverlayOperator):
                         r = r_f.acquire(1)
                         aemit(ws, r)
                         r_f.release(1)
-                    a_f.release(AT.HOLD)
+                    a_f.release(hold)
 
         aws = [self._aws_of(c) for c in range(COLS)]
         tabs = {c: [Buffer(gt_ty, name=f"{P}_agt{c}", tile=Tile(c, self.ATTN_ROW), initial_value=gt)] * 2 if attn.gate_tab else []

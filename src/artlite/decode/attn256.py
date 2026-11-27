@@ -327,12 +327,24 @@ class AttnShape:
         self.qc = cfg.num_attention_heads // COLS
         self.rqc = self.qc // self.hpc  # (query heads a round; a chain's: its columns')
         assert self.qc == self.hpc * self.rqc and 1 <= self.rqc <= 4, (self.qc, self.hpc)
+        assert not (self.one and self.hpc > 1), "heads a column: the sub-step designs' rounds (the one pass is the 8-slot ones')"
         # (the raw K, V object of a slot: the round's RQC heads (a chain's: all its KV heads))
         self.rawkv_h = self.kvh if self.hpc == 1 else self.rqc
         assert 1 <= self.qc <= 4 and 2 * 2 * self.qc * self.hd <= xpay and \
             4 * (2 * self.hd + 2 * self.rot * self.smax) <= xpay and 4 * self.hd * self.rawkv_h <= xpay
         assert self.rec.pg(a_bytes) == POS_PER_GROUP
         self.a_bytes, self.a_obj = a_bytes, a_bytes if a_obj is None else a_obj
+        # (the cache's objects and the A stream's: a group's cache objects (``rec.objects``: the K objects of the record
+        # pairs, the V object) lie contiguously in KV, so a group is ``rec.objects * a_bytes`` bytes; the stream's objects
+        # are the design's tile (a_obj). Where a tile holds a whole group (a cache object smaller than it: a hd-128
+        # record's 1 152 B K object against a 9 216 B tile), the core takes the group as one object (PACK: aobj does
+        # the K half's arithmetic, its softmax and the V half's) and holds one of it (``hold``) for the records; else a
+        # tile is a cache object (the qwen35 models' 9 280 B hd-256 ones) and the core's objects are the cache's)
+        group = self.rec.objects * self.a_bytes
+        assert (a_obj is None or group % self.a_obj == 0) and group >= self.a_obj, (group, self.a_obj)
+        self.a_objs = group // self.a_obj  # (the stream's objects per cache group)
+        self.group_bytes, self.a_pack = self.a_objs * self.a_obj, group // self.a_obj < self.rec.objects
+        self.hold = self.a_objs if self.a_pack else HOLD  # (the A objects the sub-step's group holds for its records)
         # (the tail object holds the open record's V rows; the V pair and P panels it is encoded into are the core's (the
         # second octet's Q panels and its P panels: the assert below), so a cache object as small as a hd-128 record's
         # rows fits its cache)
@@ -511,7 +523,8 @@ class AttnShape:
         8 slots (``decode.protocol.M_SP``)."""
         v = dict(p=p, a=Attr(self.workspace()), at=self.at(tail), QC=self.qc, RQC=self.rqc, HPC=self.hpc, NPH=self.nph,
                  SETS=self.sets, NO=self.octets, SMAX=self.smax,
-                 HD=self.hd, ND=self.nd, ROT=self.rot, HOLD=HOLD, PS=self.ps, PO=self.po,
+                 HD=self.hd, ND=self.nd, ROT=self.rot, HOLD=HOLD, HOLD_OBJ=self.hold, A_OBJS=self.a_objs,
+                 PACK=self.a_pack, GROUP=self.group_bytes, PS=self.ps, PO=self.po,
                  REC_K=self.rec_k, REC_V=self.rec_v, ROWS_B=self.rows_b, eps=repr(self.eps),
                  C_LEN=self.c_len, META=META, NX_PER_NORM=nx_per_norm, OBJ=self.a_bytes, A_OBJ=self.a_obj,
                  PAIR_K=2 * self.rec_k, NO_OBJ=self.nd * self.qc, ND_CHUNKS=self.nd_chunks,
