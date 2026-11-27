@@ -31,14 +31,17 @@ def replay_design(op: "PrefillNormOperator") -> Module:
     nl = 2 if op.lo else 1  # (lo: the chunk's hi panels, then its lo panels)
     pan_ty = np.ndarray[(nl * CH // 8 * U,), bf]
     w_ty = np.ndarray[(E,), bf]
+    t_ty = np.ndarray[(E,), bf]  # (the shift's per-channel t: one row of E bf16, as the weight)
     st_ty = np.ndarray[(256 + 64,), np.dtype[np.float32]]
     k_w = Kernel(f"{p}_wc", "kernel.o", [chunk_ty, w_ty, np.int32])
     sfx = {0: "0p" if pre else "0", 1: "", 2: "2"}[nd]
     dch = [np.ndarray[(8 * CH * nd,), bf]] if nd else []  # (two deltas: one object of both chunks)
     w1 = [w_ty] if pre else []  # (pre: w1 before the deltas' place)
+    ts = [t_ty] if op.shift else []  # (the shift: after the weight, before the outputs)
     k_a = Kernel(f"{p}_ra{sfx}", "kernel.o", [chunk_ty, *dch, *w1, st_ty, np.int32])
     k_b = Kernel(f"{p}_rb0l" if op.lo else f"{p}_rb{sfx}", "kernel.o",
-                 [chunk_ty, *dch, *w1, w_ty, st_ty, pan_ty, *([chunk_ty] if add else []), np.int32])
+                 [chunk_ty, *dch, *w1, w_ty, *ts, st_ty, pan_ty, *([chunk_ty] if add else []), np.int32])
+    k_t = [Kernel(f"{p}_w", "kernel.o", [t_ty, t_ty])] if op.shift else []  # (t's row into the core's buffer)
     # memtile: a group [8 tokens][E] -> the core as chunks [kc][8 tokens][CH], twice; two deltas: their groups
     # side by side, as chunk pairs [kc][delta][8 tokens][CH] (a core has two input DMA channels, a shim two
     # output channels)
@@ -54,11 +57,21 @@ def replay_design(op: "PrefillNormOperator") -> Module:
     df = [replayed("pnd", c, nd) for c in range(op.cols)] if nd else []
     of = [ObjectFifo(chunk_ty, name=f"pn_o{c}", depth=2) for c in range(op.cols)] if add else []
     pf = [ObjectFifo(pan_ty, name=f"pn_p{c}", depth=2) for c in range(op.cols)]
+    # (the shift: t straight from the shim, one row of E bf16, into the core's other input channel)
+    tf = [ObjectFifo(t_ty, name=f"pn_t{c}", depth=2) for c in range(op.cols)] if op.shift else []
 
     def core(x_f, p_f, kw, ka, kb, wb, st, *rest):
+        # (``rest``: the delta's fifo and the x_out's with ``add``; w1's buffer with ``pre``; the shift's fifo, its
+        # copy kernel and its buffer with ``shift`` (the three exclude one another))
         d_f, o_f = rest if add else (None, None)
-        wp = list(rest) if pre else []  # (pre: w1's buffer)
+        w1b = rest[0] if pre else None
+        t_f, kt, tb = rest if op.shift else (None, None, None)
+        wp = [w1b] if pre else []
         for _ in forever_():
+            if op.shift:  # (t: one row into the core's buffer, once per run, as the weight objects)
+                tt = t_f.acquire(1)
+                kt(tt, tb)
+                t_f.release(1)
             for wt in [*wp, wb]:  # the weight objects (w in every row), each sent twice
                 for rep in range(2):
                     for kc in range_(n_kc):
@@ -85,6 +98,8 @@ def replay_design(op: "PrefillNormOperator") -> Module:
                         kb(x, d, wb, st, pn, xo, kc)
                         o_f.release(1)
                         d_f.release(1)
+                    elif op.shift:
+                        kb(x, wb, tb, st, pn, kc)
                     else:
                         kb(x, *wp, wb, st, pn, kc)
                     p_f.release(1)
@@ -98,6 +113,8 @@ def replay_design(op: "PrefillNormOperator") -> Module:
             args += [df[c][1].cons(), of[c].prod()]
         elif pre:
             args.append(Buffer(w_ty, name=f"pn_w1{c}"))
+        if op.shift:
+            args += [tf[c].cons(), *k_t, Buffer(t_ty, name=f"pn_tb{c}")]
         workers.append(Worker(core, args, tile=Tile(c, 2), stack_size=op.STACK, while_true=False))
 
     n = T * E
@@ -121,6 +138,7 @@ def replay_design(op: "PrefillNormOperator") -> Module:
     d_h = [f[0].prod(tile=Tile(c, 0)) for c, f in enumerate(df)]
     o_h = [f.cons(tile=Tile(c, 0)) for c, f in enumerate(of)]
     p_h = [f.cons(tile=Tile(c, 0)) for c, f in enumerate(pf)]
+    t_h = [f.prod(tile=Tile(c, 0)) for c, f in enumerate(tf)]
 
     # (a group's row in pieces: bf16 blocks' within a shim BD's inner dimension, panels' as ever)
     ps = next(k for k in (1, 2, 4, 5, 8) if E // 64 % k == 0 and (U == 36 or E // 64 // k * U <= 2046))
@@ -128,6 +146,8 @@ def replay_design(op: "PrefillNormOperator") -> Module:
     def seq(*a):
         if add:
             x, d, w, xo, xn, xh, ph, dh, oh = a
+        elif op.shift:
+            x, w, t, xn, xh, th, ph = a
         else:
             x, w, xn, xh, ph = a
         tg = TaskGroup()
@@ -138,6 +158,8 @@ def replay_design(op: "PrefillNormOperator") -> Module:
             # 768: Inkling's hidden 2304)
             xh[c].fill(w, TensorAccessPattern((nw * E,), 0, [nw, 8, E // wr, wr], [E if pre else 0, 0, wr, 1]),
                        group=tg)
+            if op.shift:  # (t: one row of E bf16, as the weight's rows without the copies)
+                th[c].fill(t, TensorAccessPattern((E,), 0, [1, 1, E // wr, wr], [0, 0, wr, 1]), group=tg)
             xh[c].fill(x, groups(c), group=tg)
             if add:
                 dg = dgroups(c)
@@ -163,7 +185,8 @@ def replay_design(op: "PrefillNormOperator") -> Module:
     vt = np.ndarray[(n,), bf]
     n_ds = (nd - 1) * op.d_stride + n_d
     types = [vt] + ([np.ndarray[(n_ds,), bf]] if add else []) + [np.ndarray[((2 if pre else 1) * E,), bf]]
+    types += ts  # (the shift's t)
     types += [vt] if add else []
     types.append(np.ndarray[(nl * T * P // 64 * U,), bf])
-    rt = Runtime(seq, [*types, x_h, p_h, *([d_h, o_h] if add else [])])
+    rt = Runtime(seq, [*types, x_h, *([t_h] if op.shift else []), p_h, *([d_h, o_h] if add else [])])
     return Program(NPU2(), rt, workers=workers).resolve_program()
