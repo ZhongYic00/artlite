@@ -1,6 +1,7 @@
-"""The gated attention of head_dim 256 on the multi-slot decode overlay (a design with the core: ``attn256_design``; its
-host side: ``attn256_steps``): full-attention layers (head_dim 256, NeoX RoPE on the first 64 dims, q / k RMS-normed per
-head, a sigmoid output gate: the qwen35 models') for the token slots of a step at positions p .. p + S - 1.
+"""The gated attention of a model's head_dim (``AttnSpec.hd``: 256 for the qwen35 models (9B, 27B), 128 for MOSS-Image's
+DiT; ``AttnSpec.rot`` the rotated pairs: NeoX on the first 2 rot dims) on the multi-slot decode overlay (a design with the
+core: ``attn256_design``; its host side: ``attn256_steps``): full-attention layers (q / k RMS-normed per head, a sigmoid
+output gate: the qwen35 models') for the token slots of a step at positions p .. p + S - 1.
 
 The KV heads' columns form chains of NPH = 8 / KV heads (9B / 27B NPH 2, MiniCPM-V 4): column c attends with its QC
 query heads (27B 3, 9B 2, MiniCPM-V 1) to KV head c // NPH over the whole cache (``decode.kv``'s d-block-major layout with
@@ -165,14 +166,17 @@ M_WLATE = ATT.block("M_WLATE", 2, at=49)
 M_WHOLE = ATT.word("M_WHOLE", at=51)
 KIND_FULL, KIND_SWA = 0, 1
 
-HD = 256  # head_dim
+# The shapes a spec can have are its own (``AttnSpec``: hd, rot); these are the default spec's (qwen35's 9B / 27B), which
+# the modules that assume their shapes (the decode overlay's designs, the prefill's, the tests) read without a shape.
+HD = 256  # head_dim (of the default spec)
+ROT = 32  # rotated pairs (of the default spec: dims i, i + 32 for i < 32)
 ND = HD // 8  # d-blocks (panels per record part)
 REC = Records(HD, 1)
 REC_K, REC_V, ROWS_B = REC.k_bytes, REC.v_bytes, REC.rows_bytes  # bytes of a K record, a V record, its rows (a ring slot)
-POS_PER_GROUP = 32  # 4 records: a K object and a V object
+POS_PER_GROUP = 32  # 4 records: a K object and a V object (a group's records per object = POS_PER_GROUP / 8)
 OBJS = REC.objects  # cache objects of a group
-OBJ_BYTES = 9280  # the overlay's objects: a weight tile (1024 columns: 16 rows of Q4_0, Q4_K) and a cache object
-ROT = 32  # rotated pairs (dims i, i + 32 for i < 32)
+OBJ_BYTES = 9280  # the overlay's objects: a weight tile (1024 columns: 16 rows of Q4_0, Q4_K) and a cache object (of the
+# default spec: a head_dim 256 record's group of 32 positions; another head_dim's object must make REC.pg() 32 too)
 MAX_ROWS = 16  # query rows of a sub-step at most (``AttnShape.sub``), the gates in the core's sight
 MAX_ROWS_G = 24  # with the main core applying the gates (``AttnShape.main_gates``: dense models' designs)
 # a V record's drain into its pair (txn.shim_bd dims, words): ND panels 144 B apart
@@ -252,14 +256,17 @@ _MAIN_ONE = templating.load("artlite/decode/attn256.main_one.cc.jinja")
 
 
 class AttnSpec(NamedTuple):
-    """What a model's attention asks of the core: ``norms``: q / k RMS-normed per head with weights from the F_ATT
+    """What a model's attention asks of the core: ``hd``: head_dim; ``rot``: the rotated pairs (NeoX: dims i, i + ``rot``
+    for i < ``rot``, at fp32 of both cos and sin); ``norms``: q / k RMS-normed per head with weights from the F_ATT
     object (qwen35's; else none, q scaled by log2(e) / 16 in the core); ``gate``: "dim", a sigmoid gate per dim (a q
     object's [q | gate] per head), or "head", one per head (the q object's QC gates after its heads' q, each broadcast
     over its head's dims by the main core); ``window``: the sliding-window layers' window (0: none; then the F_ATT
-    object's M_KIND says a layer's kind: a full layer's rotation of the first 32 pairs at fp32, a sliding-window layer's
-    of all 128 at bf16, the cache streamed from its window's first group, M_G0, the keys before a row's window masked,
-    M_WREC); ``branch``: branching steps (``M_BRANCH``). One pass only past qwen35's."""
+    object's M_KIND says a layer's kind: a full layer's rotation of the first ``rot`` pairs at fp32, a sliding-window
+    layer's of all ``hd // 2`` at bf16, the cache streamed from its window's first group, M_G0, the keys before a row's
+    window masked, M_WREC); ``branch``: branching steps (``M_BRANCH``). One pass only past qwen35's."""
 
+    hd: int = HD
+    rot: int = ROT
     norms: bool = True
     gate: str = "dim"
     window: int = 0
@@ -284,22 +291,30 @@ class AttnShape:
 
     def __init__(self, cfg: AttnConfig, max_positions: int, *, c_len: int = 64, a_bytes: int = OBJ_BYTES, xpay: int = 4096,
                  slots: int = SLOTS, spec: AttnSpec = QWEN, passes: int = 1, core_gates: bool = False):
-        """slots: a step's slots at most (a design of 8: ``one``); spec: the model's attention (``AttnSpec``); passes:
-        (one pass) a step's passes at most (the sequences whose slots a step may hold: module docstring); core_gates: a
-        dense model's gates in the attention core all the same (its sub-steps of fewer slots: the main core's program
-        memory for other code, a PARO checkpoint's rotations)."""
-        assert cfg.head_dim == HD and cfg.rope_dims == 2 * ROT and cfg.num_attention_heads % COLS == 0
+        """slots: a step's slots at most (a design of 8: ``one``); spec: the model's attention (``AttnSpec``: its head_dim
+        and rotated pairs, the spec's own shapes); passes: (one pass) a step's passes at most (the sequences whose slots
+        a step may hold: module docstring); core_gates: a dense model's gates in the attention core all the same (its
+        sub-steps of fewer slots: the main core's program memory for other code, a PARO checkpoint's rotations). a_bytes:
+        the cache's objects (``xpay``: the X object's bytes): ``rec.pg(a_bytes)`` must be 32 (4 records per group: the
+        K objects' pairs)."""
+        self.hd, self.rot = spec.hd, spec.rot
+        self.nd = self.hd // 8  # (d-blocks per record part)
+        self.rec = Records(self.hd, 1)
+        self.rec_k, self.rec_v, self.rows_b = self.rec.k_bytes, self.rec.v_bytes, self.rec.rows_bytes
+        assert cfg.head_dim == self.hd and cfg.rope_dims == 2 * self.rot and cfg.num_attention_heads % COLS == 0
         self.one = slots == 8  # (module docstring "One pass")
         self.spec = spec
         assert spec == QWEN or self.one, spec
         assert spec.gate in ("dim", "head") and (spec.window == 0 or spec.window % 8 == 0), spec
         self.smax = slots if self.one else SLOTS
         self.kvh = cfg.num_key_value_heads
-        assert COLS % self.kvh == 0 and COLS // self.kvh >= 2 and 2 * HD * self.kvh <= xpay
+        assert COLS % self.kvh == 0 and COLS // self.kvh >= 2 and 2 * self.hd * self.kvh <= xpay
         self.nph = COLS // self.kvh
         self.qc = cfg.num_attention_heads // COLS
-        assert 1 <= self.qc <= 4 and 2 * 2 * self.qc * HD <= xpay and 4 * (2 * HD + 64 * self.smax) <= xpay
-        assert REC.pg(a_bytes) == POS_PER_GROUP
+        assert 1 <= self.qc <= 4 and 2 * 2 * self.qc * self.hd <= xpay and \
+            4 * (2 * self.hd + 2 * self.rot * self.smax) <= xpay
+        assert self.rec.pg(a_bytes) == POS_PER_GROUP
+        self.a_bytes = a_bytes
         # (a sub-step's slots: as many as the core holds the chain's query rows for; then a step takes up to u
         # sub-steps, one more where its slots cross a group. A dense model's main core has the program memory to apply
         # the gates: then the core takes more rows)
@@ -322,12 +337,12 @@ class AttnShape:
         self.po = PO
         self.ps = rup(self.po * self.octets, 64)  # (a group's P panels: a panel stream starts 64-byte aligned)
         assert A_QA + self.octets <= A_HP and self.octets <= 3  # (pvs)
-        self.c_len, self.a_bytes = c_len, a_bytes
+        self.c_len = c_len
         self.r_bytes = 2 * c_len * (2 if self.main_gates else 1)  # (an R object: o fp32 when the main core gates it)
         self.eps = cfg.rms_norm_eps
         self.groups = -(-max_positions // POS_PER_GROUP)
         self.max_positions = self.groups * POS_PER_GROUP
-        self.head_bytes = OBJS * a_bytes * self.groups  # a KV head's cache
+        self.head_bytes = self.rec.objects * a_bytes * self.groups  # a KV head's cache
         self._plan()
 
     def _plan(self) -> None:
@@ -335,7 +350,7 @@ class AttnShape:
         in the main core's memory (``ext``: an ``Addr`` of "mw" its workspace past its residual or "mx" its sum panels):
         the gates there (unless the main core applies them), the norms and the step's V too where the octets' Q panels
         then fit the core's L1, else the Q panels that do not."""
-        y = ("y", 4 * 32 * (ND + 1) * self.sets)
+        y = ("y", 4 * 32 * (self.nd + 1) * self.sets)
         st = (STATE.size if self.spec.window else ONE_WORDS) if self.one else A_WORDS
         own = [("st", 4 * st), y, ("ml", 4 * 64 * self.sets), ("sc", 4 * 128 * self.sets),
                ("pp", self.ps)]
@@ -350,22 +365,22 @@ class AttnShape:
             self.ext[name] = Addr(r, (self.ext_w if r == "mw" else self.ext_x) - free[r])
             free[r] -= n
 
-        cold = [("nrm", 4 * (2 * HD + 64 * self.smax)), ("vn", 2 * HD * self.smax)]
+        cold = [("nrm", 4 * (2 * self.hd + 2 * self.rot * self.smax)), ("vn", 2 * self.hd * self.smax)]
         if self.one:
             for name, n in cold:
                 put(name, n)
-            put("kr", ROWS_B, ("mx", "mw"))
-            put("km", 2 * REC_K, ("mx", "mw"))
-            put("kb", REC_K, ("mx", "mw"))
-            pan = PANEL_BYTES * ND
+            put("kr", self.rows_b, ("mx", "mw"))
+            put("km", 2 * self.rec_k, ("mx", "mw"))
+            put("kb", self.rec_k, ("mx", "mw"))
+            pan = PANEL_BYTES * self.nd
             own += [("qa0", min(self.qc, 2) * pan), ("qa1", pan)] if self.qc > 2 else [("qa0", self.qc * pan)]
-            own.append(("kn", REC_K))
-            assert ROWS_B + 2 * REC_V + PANEL_BYTES * self.qc <= self.a_bytes  # (tobj: past a tail's rows its V pair, the P panels)
+            own.append(("kn", self.rec_k))
+            assert self.rows_b + 2 * self.rec_v + PANEL_BYTES * self.qc <= self.a_bytes  # (tobj: past a tail's rows its V pair, the P panels)
         else:
-            own.append(("kb", max(9 * ND * self.smax, REC_V)))  # (the slots' K blocks; aemit: a record's V panels)
-            qa = [(f"qa{o}", 2 * PANEL_BYTES * ND) for o in range(self.octets)]
+            own.append(("kb", max(9 * self.nd * self.smax, self.rec_v)))  # (the slots' K blocks; aemit: a record's V panels)
+            qa = [(f"qa{o}", 2 * PANEL_BYTES * self.nd) for o in range(self.octets)]
             if not self.main_gates:
-                put("gs", 2 * self.rows * HD)
+                put("gs", 2 * self.rows * self.hd)
                 put(*cold[1], ("mx",))
                 own += cold[:1] + qa
             else:
@@ -375,12 +390,12 @@ class AttnShape:
                 own += qa[:n_own]
                 for name, n in qa[n_own:]:
                     put(name, n, ("mx", "mw"))
-            assert "qa0" in dict(own) and self.octets >= 2 and 2 * REC_V <= 2 * PANEL_BYTES * ND  # (tobj: a tail's V pair in the
+            assert "qa0" in dict(own) and self.octets >= 2 and 2 * self.rec_v <= 2 * PANEL_BYTES * self.nd  # (tobj: a tail's V pair in the
             # second octet's Q panels)
         self.mx_bytes = self.ext_x - free["mx"]  # (of the main core's sum panels)
         self._ws = regions(own)
         assert self._ws["size"] + fixed <= L1_BYTES, (self._ws["size"], fixed)
-        assert 4 * 128 * self.sets >= 4 * HD  # (kf: the scores' region)
+        assert 4 * 128 * self.sets >= 4 * self.hd  # (kf: the scores' region)
 
     def at(self, tail: int) -> list[tuple[int, Addr]]:
         """The address state words abegin sets: (word, address); tail: the main core's workspace offset past its
@@ -412,8 +427,8 @@ class AttnShape:
         else:
             no = 32 * self.qc if self.one else 4 * n * ((self.nph * self.qc if last else 0) if split else self.qc)
         nr = self.records(n)
-        k = REC_K if self.one else 2 * REC_K  # (one pass: a K record; sub-steps: its pair)
-        return no + {ROLE_K: nr * k, ROLE_V: nr * (REC_V + ROWS_B), ROLE_O: 0}[role] // (2 * self.c_len)
+        k = self.rec_k if self.one else 2 * self.rec_k  # (one pass: a K record; sub-steps: its pair)
+        return no + {ROLE_K: nr * k, ROLE_V: nr * (self.rec_v + self.rows_b), ROLE_O: 0}[role] // (2 * self.c_len)
 
     @staticmethod
     def splits(g: int) -> bool:
@@ -454,8 +469,9 @@ class AttnShape:
         """nx_per_norm: the design's input objects per norm-weight object; packed8: the main core's inputs packed in a design of
         8 slots (``decode.protocol.M_SP``)."""
         v = dict(p=p, a=Attr(self.workspace()), at=self.at(tail), QC=self.qc, NPH=self.nph, SETS=self.sets, NO=self.octets, SMAX=self.smax,
-                 HD=HD, ND=ND, HOLD=HOLD, PS=self.ps, PO=self.po, REC_K=REC_K, REC_V=REC_V, ROWS_B=ROWS_B, eps=repr(self.eps),
-                 C_LEN=self.c_len, META=META, NX_PER_NORM=nx_per_norm, OBJ=self.a_bytes, PAIR_K=2 * REC_K, NO_OBJ=32 * self.qc,
+                 HD=self.hd, ND=self.nd, ROT=self.rot, HOLD=HOLD, PS=self.ps, PO=self.po,
+                 REC_K=self.rec_k, REC_V=self.rec_v, ROWS_B=self.rows_b, eps=repr(self.eps),
+                 C_LEN=self.c_len, META=META, NX_PER_NORM=nx_per_norm, OBJ=self.a_bytes, PAIR_K=2 * self.rec_k, NO_OBJ=32 * self.qc,
                  GATE_MAIN=self.main_gates, PACKED8=packed8, ROUNDS=self.rounds, NORMS=self.spec.norms,
                  GATE_HEAD=self.spec.gate == "head", WINDOW=self.spec.window, BRANCH=self.spec.branch,
                  KIND_SWA=KIND_SWA, LOG2E16=repr(float(np.float32(math.log2(math.e) / 16))),
@@ -517,8 +533,8 @@ def window_words(p: int, window: int, *, block: bool = False) -> tuple[int, int,
 # ----------------------------------------------------------------------
 
 
-def rope_cs(cfg: AttnConfig, positions: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """cos, sin (n, 32) fp32 of positions' angles (``cfg.rope_theta``; qwen35's: (n,) text positions or (n, 3) (T, H,
-    W))."""
+def rope_cs(cfg: AttnConfig, positions: np.ndarray, *, rot: int = ROT) -> tuple[np.ndarray, np.ndarray]:
+    """cos, sin (n, rot) fp32 of positions' angles (``cfg.rope_theta``; qwen35's: (n,) text positions or (n, 3) (T, H,
+    W)); rot: the spec's rotated pairs (``AttnSpec.rot``: the first ones of the head's dims)."""
     rows = cos_sin_rows(cfg.rope_theta(positions))
-    return np.ascontiguousarray(rows[:, :ROT]), np.ascontiguousarray(rows[:, ROT:])
+    return np.ascontiguousarray(rows[:, :rot]), np.ascontiguousarray(rows[:, rot:])

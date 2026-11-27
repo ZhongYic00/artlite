@@ -8,10 +8,10 @@ namespace {
 
 {# a head's row: x / rms(x) w (where this core gates o, no program memory to spare: the norm's loop no hardware loop),
    then the NeoX rotation of dims 0 .. 63 #}
-{% set nrm, rope = km.rms_norm(HD, eps=eps | float, weight=True, loop="" if GATE_MAIN else "min1"), km.rope(32) %}
+{% set nrm, rope = km.rms_norm(HD, eps=eps | float, weight=True, loop="" if GATE_MAIN else "min1"), km.rope(ROT) %}
 {{ nrm.src }}
 {{ rope.src }}
-// 256 bf16 x -> fp32 out = x / rms(x) w, its dims 0 .. 63 rotated by cs [cos 32 | sin 32]
+// {{ HD }} bf16 x -> fp32 out = x / rms(x) w, its dims 0 .. {{ 2 * ROT - 1 }} rotated by cs [cos {{ ROT }} | sin {{ ROT }}]
 __attribute__((noinline)) void {{ p }}_norm_rope(const bfloat16 *__restrict x, const float *__restrict w,
                                                  const float *__restrict cs, float *__restrict out)
 {
@@ -297,7 +297,7 @@ __attribute__((minsize)) void {{ p }}_abegin(const bfloat16 *__restrict x, int32
 {% for w, (r, off) in at %}
     st[{{ w }}] = (int32_t)((uintptr_t){{ r }} + {{ off }});
 {% endfor %}
-    al::copy<{{ 2 * HD + 64 * SMAX }}, 16>(AP(float, {{ A_NRM }}), (const float *)(x + {{ 2 * META }}));
+    al::copy<{{ 2 * HD + 2 * ROT * SMAX }}, 16>(AP(float, {{ A_NRM }}), (const float *)(x + {{ 2 * META }}));
 }
 
 // A main core's norm-weight object: the input objects under it
@@ -329,7 +329,7 @@ __attribute__((minsize)) void {{ p }}_aq(const bfloat16 *__restrict x, int32_t *
     const int kc = QR == {{ QC }} ? 0 : {{ p }}_divs(i, S), s = i - S * kc, h0 = {{ QC }} * kc;
     const bfloat16 *__restrict pay = x + {{ 2 * META }};
     const float *__restrict nrm = AP(float, {{ A_NRM }});
-    const float *__restrict cs = nrm + {{ 2 * HD }} + 64 * (st[{{ A_SA }}] + s);
+    const float *__restrict cs = nrm + {{ 2 * HD }} + {{ 2 * ROT }} * (st[{{ A_SA }}] + s);
     AIE_LOOP_NO_UNROLL
     for (int h = 0; h < {{ QC }}; h++) {
         const int r = QR * s + h0 + h;
@@ -364,7 +364,7 @@ __attribute__((minsize)) void {{ p }}_akv(const bfloat16 *__restrict x, int32_t 
     st[{{ A_KS }}] = s + 1;
     const bfloat16 *__restrict kv = x + {{ 2 * META }} + {{ 2 * HD }} * st[{{ A_KH }}];
     const float *__restrict nrm = AP(float, {{ A_NRM }});
-    const float *__restrict cs = nrm + {{ 2 * HD }} + 64 * (st[{{ A_SA }}] + s);
+    const float *__restrict cs = nrm + {{ 2 * HD }} + {{ 2 * ROT }} * (st[{{ A_SA }}] + s);
     float *__restrict kf = AW(float, {{ a.sc }});  // (the scores' region, before the cache)
     {{ p }}_norm_rope(kv, nrm + {{ HD }}, cs, kf);
     al::BOut<> ko((bfp16ebs8 *)(AW(uint8_t, {{ a.kb }}) + {{ 9 * ND }} * s));

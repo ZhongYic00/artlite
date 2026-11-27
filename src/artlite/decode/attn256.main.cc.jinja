@@ -24,7 +24,7 @@ namespace {
 extern "C" {
 
 // A skipped X object: a q object of the column's o (aq's order): its heads' sigmoid(gate) into the gate table gt
-// ([row][256] bf16 in the helper's x panels, idle in the attention)
+// ([row][{{ HD }}] bf16 in the helper's x panels, idle in the attention)
 __attribute__((minsize)) void {{ p }}_mgate(const bfloat16 *__restrict x, int32_t *__restrict ws, bfloat16 *__restrict gt)
 {
     int32_t *__restrict st = ws;
