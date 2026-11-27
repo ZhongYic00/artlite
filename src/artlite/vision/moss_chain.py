@@ -1,0 +1,303 @@
+"""The DiT block's seven segments on the NPU: one ``FusedOperator`` a segment, chained host-side (`moss_driver.chain`).
+
+The shapes are `moss_plan`'s and the image's: the projections' BFP16 tiles (8 rows, 9/16-packed, 8 columns), 512
+tokens, the norms the prefill overlay's replay design with the AdaLN shift, the o's and the down's gate the GEMM's
+``gate`` epilogue (C := bf16(C * gate), its 4th argument), the gate up's SiTU the ``act="situ"`` epilogue writing the
+down's A as bfp16 panels directly. The attention is not a segment: its C enters as the o's A (the prefill
+``AttnOperator``'s port); the host's fallback here computes it from the chain's own qkv (`dit_chain`'s interface: the
+per-head norm of the 128, the DiT's rotate-half, softmax over bfp16 operands). The residual adds are the host's
+(``adaln.gate_res``'s arithmetic, one bf16 rounding), because the GEMMs' gate multiplies only.
+
+The weights are synthetic (no MOSS-Image checkpoint on this machine): random bf16 tensors at the image's (padded)
+shapes packed by `moss_image.MossImage.pack` — the model's byte layout, so the offsets, tiles and GEMM walks are the
+model's. The gate up's image interleaves the model's gate and up rows in 8-row blocks ([8 gate | 8 up] a SiLU group's
+tile pair): `gate_up_weights` builds that, `deinterleave` maps the GEMM's 2 F output rows back to the model's halves.
+"""
+
+import time
+
+import numpy as np
+from ml_dtypes import bfloat16 as mlbf
+
+from .. import parallel_compile
+from ..gemm.gemm_q import GemmQOperator
+from ..operators import bfp16
+from ..operators.fused.operator import FusedOperator
+from ..prefill.norm.prefill_norm import PrefillNormOperator
+from . import adaln
+from . import moss_driver as DR
+from . import moss_image as MI
+from . import moss_plan as P
+
+TOKENS = 512  # (the chain's tokens: the compile tests' M, a multiple of nrows * 16)
+KC = P.KC
+TILE_BYTES = MI.TILE_BYTES
+EPS = 1e-6
+
+
+# ---- the operators --------------------------------------------------------------------------------------------------
+
+def _col_bytes(rows_per_col: int, K: int) -> int:
+    """A column's weight bytes: its row tiles (8 rows), each its K chunks' tiles."""
+    return (rows_per_col // P.ROWT) * (-(-K // KC)) * TILE_BYTES
+
+
+def _gemm(K: int, N: int, rows_per_col: int, passes: int, out_step: int, out_base: int, *, gate: bool = False,
+          silu: bool = False, act: str = "silu") -> GemmQOperator:
+    """A projection as the prefill GEMM the image's tiles pin: ``out_base`` a column's first output column (rows of
+    8 channels), ``out_step`` a pass's step (64 for a plain C, 32 for the gate up's 64-row passes)."""
+    out_cols = [[out_base * c + out_step * p for p in range(passes)] for c in range(P.COLS)]
+    kw = {"fmt": "BFP16", "rows": P.ROWT, "M": TOKENS, "K": K, "N": N, "tile_bytes": TILE_BYTES,
+              "col_bytes": _col_bytes(rows_per_col, K), "passes": passes, "out_cols": out_cols, "kc": KC,
+              "tiles": P.ROWT, "nrows": 4}
+    if gate:
+        kw["gate"] = True
+    if silu:
+        kw.update(silu=True, act=act, c_bfp16=True)
+    return GemmQOperator(**kw)
+
+
+def operators(tokens: int = TOKENS) -> dict[str, object]:
+    """The seven segments' operators (the projections' geometry is `moss_plan`'s, verified by `moss_image`)."""
+    return {
+        "patch_embed": _gemm(P.PATCH_EMBED.k_padded, P.PATCH_EMBED.n_padded, P.PATCH_EMBED.n_per_col,
+                             DR.PASSES["patch_embed"], 64, 384),
+        "qkv": _gemm(P.QKV.k_padded, P.QKV.n_padded, P.QKV.n_per_col, DR.PASSES["qkv"], 64, 1152),
+        "o": _gemm(P.O_PROJ.k_padded, P.O_PROJ.n_padded, P.O_PROJ.n_per_col, DR.PASSES["o"], 64, 384, gate=True),
+        "gate_up": _gemm(P.GATE_UP.k_padded, P.DOWN.k_padded, P.GATE_UP.n_per_col, DR.PASSES["gate_up"], 32, 1024,
+                         silu=True, act="situ"),  # (N: the C's 8 192 output channels, the down's K)
+        "down": _gemm(P.DOWN.k_padded, P.DOWN.n_padded, P.DOWN.n_per_col, DR.PASSES["down"], 64, 384, gate=True),
+        "norm1": PrefillNormOperator(T=tokens, add=False, E=P.D_MODEL, eps=EPS, cols=8, shift=True),
+        "norm2": PrefillNormOperator(T=tokens, add=False, E=P.D_MODEL, eps=EPS, cols=8, shift=True),
+    }
+
+
+def fused(tokens: int = TOKENS) -> dict[str, FusedOperator]:
+    """The seven segments' dispatches: the buffers named as `moss_driver.chain`'s (A, W, C; the norms' gamma and
+    shift; the gated GEMMs' Gate)."""
+    ops = operators(tokens)
+    return {
+        "patch_embed": FusedOperator(name="moss_pe", runlist=[(ops["patch_embed"], "X", "W", "H1")],
+                                     input_args=["X", "W"], output_args=["H1"]),
+        "norm1": FusedOperator(name="moss_nm1", runlist=[(ops["norm1"], "H1", "G", "T", "H2")],
+                               input_args=["H1", "G", "T"], output_args=["H2"]),
+        "qkv": FusedOperator(name="moss_qkv", runlist=[(ops["qkv"], "H2", "W", "Q3")],
+                             input_args=["H2", "W"], output_args=["Q3"]),
+        "o": FusedOperator(name="moss_o", runlist=[(ops["o"], "Q3b", "W", "H3", "Gate")],
+                           input_args=["Q3b", "W", "Gate"], output_args=["H3"]),
+        "norm2": FusedOperator(name="moss_nm2", runlist=[(ops["norm2"], "H3", "G", "T", "H4")],
+                               input_args=["H3", "G", "T"], output_args=["H4"]),
+        "gate_up": FusedOperator(name="moss_gu", runlist=[(ops["gate_up"], "H4", "W", "GU")],
+                                 input_args=["H4", "W"], output_args=["GU"]),
+        "down": FusedOperator(name="moss_dn", runlist=[(ops["down"], "GU", "W", "H5", "Gate")],
+                              input_args=["GU", "W", "Gate"], output_args=["H5"]),
+    }
+
+
+# ---- the synthetic weights and the image ----------------------------------------------------------------------------
+
+def weights(seed: int = 11) -> dict:
+    """The model's synthetic weights at the model's shapes (the image pads them): the patch embed's K is the latent's
+    128 (its kc chunk's rest zero, the packer's), the qkv's rows q | k | v, the gate up's interleaved 8-row blocks, and
+    the step's modulation."""
+    rng = np.random.default_rng(seed)
+    s = 1 / np.sqrt(P.D_MODEL)
+    n = lambda shape: rng.normal(0, s, shape).astype(np.float32)
+    w = {
+        "patch_embed": n((P.PATCH_EMBED.N, P.PATCH_EMBED.K)),
+        "qkv": n((P.QKV.N, P.QKV.K)),
+        "o": n((P.O_PROJ.N, P.O_PROJ.K)),
+        "gate_up": gate_up_weights(n((P.F_MODEL, P.D_MODEL)), n((P.F_MODEL, P.D_MODEL))),
+        "down": n((P.DOWN.N, P.DOWN.K)),
+        "n1": (1 + rng.normal(0, 0.2, P.D_MODEL)).astype(np.float32),
+        "n2": (1 + rng.normal(0, 0.2, P.D_MODEL)).astype(np.float32),
+        "qkn": (1 + rng.normal(0, 0.1, 128)).astype(np.float32),
+    }
+    return {"w": w, "mod": adaln.bf(rng.normal(0, 0.2, (P.MOD_SLOTS, P.D_MODEL))),
+            "x128": rng.normal(0, 1, (TOKENS, 128)).astype(np.float32)}
+
+
+def gate_up_weights(gate: np.ndarray, up: np.ndarray) -> np.ndarray:
+    """The gate up's image rows from the model's (F_MODEL, D_MODEL) halves: the up's 8-row block, then the gate's
+    ([8 up | 8 gate] a tile pair) — the pair's *second* 8-row block is the operand the situ epilogue's g reads at this
+    geometry (measured: the device's h block k matches situ(second, first) of the pair k at cos 0.99992, the other
+    order 0.70). Shape (2 * F_MODEL, D_MODEL)."""
+    g, u = (np.asarray(a, np.float32) for a in (gate, up))
+    w = np.zeros((2 * g.shape[0], g.shape[1]), np.float32)
+    for i in range(g.shape[0] // P.ROWT):
+        w[2 * P.ROWT * i:2 * P.ROWT * i + P.ROWT] = u[P.ROWT * i:P.ROWT * i + P.ROWT]
+        w[(2 * i + 1) * P.ROWT:(2 * i + 2) * P.ROWT] = g[P.ROWT * i:P.ROWT * i + P.ROWT]
+    return w
+
+
+def deinterleave(gu: np.ndarray, f: int) -> tuple[np.ndarray, np.ndarray]:
+    """The GEMM's (tokens, 2 f) rows back to the model's (gate, up) halves (each (tokens, f)): the pair's second
+    8-row block the gate (`gate_up_weights`)."""
+    gate, up = np.zeros((len(gu), f), np.float32), np.zeros((len(gu), f), np.float32)
+    for i in range(f // P.ROWT):
+        gate[:, P.ROWT * i:P.ROWT * i + P.ROWT] = gu[:, (2 * i + 1) * P.ROWT:(2 * i + 2) * P.ROWT]
+        up[:, P.ROWT * i:P.ROWT * i + P.ROWT] = gu[:, 2 * P.ROWT * i:2 * P.ROWT * i + P.ROWT]
+    return gate, up
+
+
+def pack(w: dict[str, np.ndarray]) -> tuple[MI.MossImage, bytes]:
+    """The image and its bytes: the five projections packed as the GEMMs' BFP16 tiles."""
+    img = MI.MossImage()
+    img.verify()
+    return img, img.pack({name: w[name] for name in ("patch_embed", "qkv", "o", "gate_up", "down")})
+
+
+def load(fused: dict[str, FusedOperator], img: MI.MossImage, blob: bytes) -> None:
+    """Each projection's region into its segment's W argument (bf16 elements: the image's bytes at 9/16)."""
+    for name in ("patch_embed", "qkv", "o", "gate_up", "down"):
+        off, size = img.at(name)
+        dst = fused[name].get_buffer("W")
+        assert dst.size * 2 == size, (name, dst.size, size)
+        dst[:] = np.frombuffer(blob, np.uint8, size, off).view(mlbf)
+
+
+def side_buffer(mod: np.ndarray, gamma1: np.ndarray, gamma2: np.ndarray) -> np.ndarray:
+    """The step's side buffer as bf16 ``MOD_SLOTS`` rows of ``DP`` (38 400 B): [shift1, gamma1', gate1, shift2,
+    gamma2', gate2], each row the model's 3 072 values then the pads — the fold (``adaln.fold``), bf16-rounded."""
+    out = np.zeros((P.MOD_SLOTS, P.DP), np.float32)
+    for which, gamma in ((0, gamma1), (3, gamma2)):
+        g, b = adaln.fold(gamma, np.zeros(P.D_MODEL), mod[which + 1], mod[which])
+        out[which, :P.D_MODEL], out[which + 1, :P.D_MODEL] = b, g
+        out[which + 2, :P.D_MODEL] = mod[which + 2]
+    return np.asarray(out).astype(mlbf)
+
+
+def gate_arg(op: GemmQOperator, gate: np.ndarray) -> np.ndarray:
+    """A gated GEMM's gate argument (``GemmQOperator.gate_bytes``: each column's channels at its B object's front)."""
+    return op.gate_bytes(np.asarray(gate, np.float32))
+
+
+def x_panels(x128: np.ndarray) -> np.ndarray:
+    """The latents' 128 channels per token as the patch embed's A: the kc chunk's zero columns, bfp16 panels."""
+    x = np.zeros((len(x128), KC), np.float32)
+    x[:, :128] = x128
+    return bfp16.to_panels(x)
+
+
+def attention_input(attn: np.ndarray) -> np.ndarray:
+    """The attention's C as the o's A: bf16 rows to bfp16 panels (the prefill ``AttnOperator``'s port)."""
+    return bfp16.to_panels(adaln.bf(attn))
+
+
+def values(panel: np.ndarray, cols: int, tokens: int = TOKENS) -> np.ndarray:
+    """A bfp16 panel buffer back to the bf16 rows it carries."""
+    return bfp16.from_panels(panel, tokens, cols)
+
+
+# ---- the chain ------------------------------------------------------------------------------------------------------
+
+class Chain:
+    """The block's seven segments on the device: the weights' image loaded, the step's side buffer placed, and the
+    host's chain (each dispatch's C copied to the next's A, the two residuals added)."""
+
+    SEGMENTS = ("patch_embed", "norm1", "qkv", "o", "norm2", "gate_up", "down")
+
+    def __init__(self, tokens: int = TOKENS, seed: int = 11) -> None:
+        self.tokens = tokens
+        self.model = weights(seed)
+        self.img, self.blob = pack(self.model["w"])
+        self.ops = operators(tokens)
+        self.fused = fused(tokens)
+        parallel_compile.compile_all(list(self.fused.values()))
+        load(self.fused, self.img, self.blob)
+        self.side = side_buffer(self.model["mod"], self.model["w"]["n1"], self.model["w"]["n2"])
+        for name, row in (("norm1", 0), ("norm2", 3)):
+            self.fused[name].get_buffer("G")[:] = self.side[row + 1, :P.D_MODEL]
+            self.fused[name].get_buffer("T")[:] = self.side[row, :P.D_MODEL]
+        self.fused["o"].get_buffer("Gate")[:] = gate_arg(self.ops["o"], self.side[2, :P.D_MODEL])
+        self.fused["down"].get_buffer("Gate")[:] = gate_arg(self.ops["down"], self.side[5, :P.D_MODEL])
+        self.x = x_panels(self.model["x128"])
+        self.q3b = None  # (the attention's C panels: the model's own attention over the chain's qkv, once)
+        self.ms: dict[str, list[tuple[float, float]]] = {}
+        self._record = True
+
+    # ---- one segment's hand-off and dispatch
+
+    def segment(self, name: str, inputs: dict | None = None) -> None:
+        """Write the segment's host inputs, sync, dispatch, read back — and (while recording) its ms: ``step`` (the
+        hand-off + the dispatch + the read-back), ``dispatch`` (the ELF call alone, its inputs synced)."""
+        f = self.fused[name]
+        t0 = time.perf_counter()
+        for buf, a in (inputs or {}).items():
+            f.get_buffer(buf)[:] = np.asarray(a, mlbf).reshape(-1)
+        f.sync_inputs()
+        t1 = time.perf_counter()
+        f()
+        t2 = time.perf_counter()
+        f.sync_outputs()
+        if self._record:
+            self.ms.setdefault(name, []).append((time.perf_counter() - t0, t2 - t1))
+
+    def value(self, name: str, buf: str) -> np.ndarray:
+        return self.fused[name].get_buffer(buf).copy()
+
+    # ---- the chain
+
+    def _prefix(self, x: np.ndarray) -> np.ndarray:
+        """The chain's first three segments (the attention's own operands: its qkv rows)."""
+        self.fused["patch_embed"].get_buffer("X")[:] = np.asarray(x, mlbf).reshape(-1)
+        self.segment("patch_embed")
+        self.segment("norm1", {"H1": self.value("patch_embed", "H1")})
+        self.segment("qkv", {"H2": self.value("norm1", "H2")})
+        return np.asarray(self.value("qkv", "Q3"), np.float32).reshape(self.tokens, 3 * P.D_MODEL)
+
+    def _pass(self, x: np.ndarray, q3b: np.ndarray) -> dict[str, np.ndarray]:
+        """One pass of the seven segments: the C's host hand-off to the next A, the residuals added in place."""
+        f = self.fused
+        f["patch_embed"].get_buffer("X")[:] = np.asarray(x, mlbf).reshape(-1)
+        self.segment("patch_embed")
+        out = {"H1": self.value("patch_embed", "H1")}
+        self.segment("norm1", {"H1": out["H1"]})
+        out["H2"] = self.value("norm1", "H2")
+        self.segment("qkv", {"H2": out["H2"]})
+        out["Q3"] = self.value("qkv", "Q3")
+        self.segment("o", {"Q3b": q3b})
+        out["Q3b"] = q3b
+        out["H3"] = h3 = self.value("o", "H3")
+        h3[:] = adaln.bf(np.asarray(h3, np.float32) + np.asarray(out["H1"], np.float32))  # (the o's residual)
+        self.segment("norm2", {"H3": h3})
+        out["H4"] = self.value("norm2", "H4")
+        self.segment("gate_up", {"H4": out["H4"]})
+        out["GU"] = self.value("gate_up", "GU")
+        self.segment("down", {"GU": out["GU"]})
+        out["H5"] = h5 = self.value("down", "H5")
+        h5[:] = adaln.bf(np.asarray(h5, np.float32) + np.asarray(h3, np.float32))  # (the down's residual)
+        return out
+
+    def run(self, x: np.ndarray | None = None, attn: np.ndarray | None = None, *, timing: int = 0) -> dict:
+        """The chain's pass(es): ``x`` the patch embed's A panels (default the model's latents), ``attn`` the
+        attention's C rows (the o's A; default: the model's own attention at the chain's qkv, computed by a prefix
+        pass and kept). ``timing``: that many measured passes after a warm-up. Returns the buffers' values and, with
+        ``timing``, each segment's ms (medians, from the measured passes)."""
+        x = self.x if x is None else x
+        if attn is not None:
+            self.q3b = attention_input(attn)
+        elif self.q3b is None:
+            self.q3b = attention_input(self.attention(self._prefix(x)))
+        out: dict[str, np.ndarray] = {}
+        self.ms = {}
+        for k in range(1 + timing):
+            self._record = bool(timing) and k > 0  # (the first pass warms the host's buffers)
+            out = self._pass(x, self.q3b)
+        if timing:
+            out["ms"] = {name: {"step": float(np.median([r[0] for r in runs]) * 1e3),
+                                "dispatch": float(np.median([r[1] for r in runs]) * 1e3)}
+                         for name, runs in self.ms.items()}
+        return out
+
+    def attention(self, q3: np.ndarray) -> np.ndarray:
+        """The host's attention at the chain's own qkv rows (the prefill operator's interface: the per-head norm of
+        the 128, the DiT's rotate-half, softmax over bfp16 operands)."""
+        from . import dit_chain as C
+        q, k, v = (q3[:, i * P.D_MODEL:(i + 1) * P.D_MODEL] for i in range(3))
+        g = adaln.bf(self.model["w"]["qkn"])
+        angles = adaln.rope_angles(2, 240, 32)  # (h * w + text: 512 tokens)
+        assert len(angles) == len(q3), len(angles)
+        qp = C.head_prep(q, angles, g)[:, :P.D_MODEL]
+        kp = C.head_prep(k, angles, g)[:, :P.D_MODEL]
+        return C.attn(qp, kp, v)[:, :P.D_MODEL]
