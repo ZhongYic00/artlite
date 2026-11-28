@@ -5,7 +5,12 @@ tokens, the norms the prefill overlay's replay design with the AdaLN shift, the 
 ``gate`` epilogue (C := bf16(C * gate), its 4th argument), the gate up's SiTU the ``act="situ"`` epilogue writing the
 down's A as bfp16 panels directly. The attention is not a segment: its C enters as the o's A (the prefill
 ``AttnOperator``'s port); the host's fallback here computes it from the chain's own qkv (`dit_chain`'s interface: the
-per-head norm of the 128, the DiT's rotate-half, softmax over bfp16 operands). The residual adds are the host's
+per-head norm of the 128, the DiT's rotate-half, softmax over bfp16 operands).
+
+The attention is the eighth dispatch (`moss_attn.BlockAttention`: the real MHA-24 decode design driven at the positions
+past the chunk's cache, see its docstring): it reads the qkv segment's rows and writes the o's A, so it sits between
+``qkv`` and ``o`` and its own ms are the chain's (``attention``). The host's arithmetic (`attention`) stays as the
+reference the tests judge the device by. The residual adds are the host's
 (``adaln.gate_res``'s arithmetic, one bf16 rounding), because the GEMMs' gate multiplies only.
 
 The weights are synthetic (no MOSS-Image checkpoint on this machine): random bf16 tensors at the image's (padded)
@@ -25,6 +30,7 @@ from ..operators import bfp16
 from ..operators.fused.operator import FusedOperator
 from ..prefill.norm.prefill_norm import PrefillNormOperator
 from . import adaln
+from . import moss_attn as MA
 from . import moss_driver as DR
 from . import moss_image as MI
 from . import moss_plan as P
@@ -195,7 +201,7 @@ class Chain:
     """The block's seven segments on the device: the weights' image loaded, the step's side buffer placed, and the
     host's chain (each dispatch's C copied to the next's A, the two residuals added)."""
 
-    SEGMENTS = ("patch_embed", "norm1", "qkv", "o", "norm2", "gate_up", "down")
+    SEGMENTS = ("patch_embed", "norm1", "qkv", "attention", "o", "norm2", "gate_up", "down")
 
     def __init__(self, tokens: int = TOKENS, seed: int = 11) -> None:
         self.tokens = tokens
@@ -212,7 +218,12 @@ class Chain:
         self.fused["o"].get_buffer("Gate")[:] = gate_arg(self.ops["o"], self.side[2, :P.D_MODEL])
         self.fused["down"].get_buffer("Gate")[:] = gate_arg(self.ops["down"], self.side[5, :P.D_MODEL])
         self.x = x_panels(self.model["x128"])
-        self.q3b = None  # (the attention's C panels: the model's own attention over the chain's qkv, once)
+        self.attn = MA.BlockAttention(tokens)  # (the block's attention: the MHA-24 decode design, real heads)
+        self.angles = adaln.rope_angles(2, 240, 32)  # (the joint sequence's phases: h * w + text = 512 tokens)
+        self.q3b = None  # (the attention's C panels)
+        self.injected = False  # (the C given as an input port, not the device's own attention)
+        self.o_rows = None  # (the device attention's rows, the last pass)
+        self.attn_ms: list[tuple[float, float, int]] = []  # (the attention's step: its 128 passes)
         self.ms: dict[str, list[tuple[float, float]]] = {}
         self._record = True
 
@@ -246,20 +257,29 @@ class Chain:
         self.segment("qkv", {"H2": self.value("norm1", "H2")})
         return np.asarray(self.value("qkv", "Q3"), np.float32).reshape(self.tokens, 3 * P.D_MODEL)
 
-    def _pass(self, x: np.ndarray, q3b: np.ndarray) -> dict[str, np.ndarray]:
-        """One pass of the seven segments: the C's host hand-off to the next A, the residuals added in place."""
+    def _pass(self, x: np.ndarray, stream: np.ndarray | None = None) -> dict[str, np.ndarray]:
+        """One pass of the seven segments: the C's host hand-off to the next A, the residuals added in place.
+        ``stream``: the block's residual input (a3-2's second block: the first's output plus the step's embedding) —
+        the patch embed is then not dispatched and ``H1`` is the stream."""
         f = self.fused
-        f["patch_embed"].get_buffer("X")[:] = np.asarray(x, mlbf).reshape(-1)
-        self.segment("patch_embed")
-        out = {"H1": self.value("patch_embed", "H1")}
+        if stream is None:
+            f["patch_embed"].get_buffer("X")[:] = np.asarray(x, mlbf).reshape(-1)
+            self.segment("patch_embed")
+            out = {"H1": self.value("patch_embed", "H1")}
+        else:
+            f["patch_embed"].get_buffer("X")[:] = 0
+            out = {"H1": np.asarray(stream, np.float32).reshape(self.tokens, P.D_MODEL)}
         self.segment("norm1", {"H1": out["H1"]})
         out["H2"] = self.value("norm1", "H2")
         self.segment("qkv", {"H2": out["H2"]})
-        out["Q3"] = self.value("qkv", "Q3")
+        out["Q3"] = q3 = self.value("qkv", "Q3")
+        if not self.injected:  # (the device attention: the qkv's q and raw k, the chunk's own cache)
+            self.q3b = self.device_attention(np.asarray(q3, np.float32).reshape(self.tokens, 3 * P.D_MODEL))
+        out["Q3b"] = q3b = self.q3b
         self.segment("o", {"Q3b": q3b})
-        out["Q3b"] = q3b
         out["H3"] = h3 = self.value("o", "H3")
-        h3[:] = adaln.bf(np.asarray(h3, np.float32) + np.asarray(out["H1"], np.float32))  # (the o's residual)
+        res = np.asarray(out["H1"], np.float32).reshape(-1)  # (the stream: the o's residual, a3-2's second block)
+        h3[:] = adaln.bf(np.asarray(h3, np.float32) + res)
         self.segment("norm2", {"H3": h3})
         out["H4"] = self.value("norm2", "H4")
         self.segment("gate_up", {"H4": out["H4"]})
@@ -269,26 +289,43 @@ class Chain:
         h5[:] = adaln.bf(np.asarray(h5, np.float32) + np.asarray(h3, np.float32))  # (the down's residual)
         return out
 
-    def run(self, x: np.ndarray | None = None, attn: np.ndarray | None = None, *, timing: int = 0) -> dict:
-        """The chain's pass(es): ``x`` the patch embed's A panels (default the model's latents), ``attn`` the
-        attention's C rows (the o's A; default: the model's own attention at the chain's qkv, computed by a prefix
-        pass and kept). ``timing``: that many measured passes after a warm-up. Returns the buffers' values and, with
-        ``timing``, each segment's ms (medians, from the measured passes)."""
+    def run(self, x: np.ndarray | None = None, attn: np.ndarray | None = None, *, stream: np.ndarray | None = None,
+            timing: int = 0) -> dict:
+        """The chain's pass(es): ``x`` the patch embed's A panels (default the model's latents), ``stream`` the block's
+        residual input (a3-2: the second block on the first's output, no patch embed), ``attn`` the attention's C rows
+        (the input port: given, not the device's own attention). ``timing``: that many measured passes after a warm-up.
+        Returns the buffers' values and, with ``timing``, each segment's ms (medians, from the measured passes)."""
         x = self.x if x is None else x
-        if attn is not None:
-            self.q3b = attention_input(attn)
-        elif self.q3b is None:
-            self.q3b = attention_input(self.attention(self._prefix(x)))
+        self.injected = attn is not None
+        if self.injected:
+            self.q3b = attention_input(attn)  # (the input port: the C given, not the device's own attention)
         out: dict[str, np.ndarray] = {}
         self.ms = {}
+        self.attn_ms = []
         for k in range(1 + timing):
             self._record = bool(timing) and k > 0  # (the first pass warms the host's buffers)
-            out = self._pass(x, self.q3b)
+            out = self._pass(x, stream)
         if timing:
             out["ms"] = {name: {"step": float(np.median([r[0] for r in runs]) * 1e3),
                                 "dispatch": float(np.median([r[1] for r in runs]) * 1e3)}
                          for name, runs in self.ms.items()}
+            if self.attn_ms:
+                out["ms"]["attention"] = {"step": float(np.median([r[0] for r in self.attn_ms]) * 1e3),
+                                          "dispatch": float(np.median([r[1] for r in self.attn_ms]) * 1e3),
+                                          "passes": self.attn_ms[-1][2]}
         return out
+
+    def device_attention(self, q3: np.ndarray) -> np.ndarray:
+        """The block's attention on the NPU at the chain's qkv rows: the chunk's K / V into the cache, then the 128
+        passes of four rows (the chain's per-head norm weight and the chunk's angles); the o's A panels."""
+        t0 = time.perf_counter()
+        k, v = q3[:, P.D_MODEL:2 * P.D_MODEL], q3[:, 2 * P.D_MODEL:]
+        self.attn.cache(k, v, self.model["w"]["qkn"], self.angles)
+        r = self.attn.run(q3, self.model["w"]["qkn"], self.angles)
+        self.o_rows = r["o"]
+        if self._record:  # (the attention's step: the cache's build + the 128 passes' dispatches, host side)
+            self.attn_ms.append((time.perf_counter() - t0, time.perf_counter() - t0, r["passes"]))
+        return attention_input(r["o"])
 
     def attention(self, q3: np.ndarray) -> np.ndarray:
         """The host's attention at the chain's own qkv rows (the prefill operator's interface: the per-head norm of
