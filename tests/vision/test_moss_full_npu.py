@@ -9,6 +9,10 @@ context for the DiT's segments and one for the VAE (``VisionDevice``), the VAE's
     MOSS_IMAGE_VAE    a python with torch and diffusers (tests/vision/moss_vae.py), for the CPU reference
     MOSS_IMAGE_REF    a CPU decode (.npy) of the same latents instead of running it (the first image's first8.npy)
     MOSS_IMAGE_STEPS  the sampling steps (default 8)
+    MOSS_IMAGE_BLOCK  the DiT's path: "chain" (the default) or "m2" (``moss_block``'s one dispatch a layer)
+    MOSS_IMAGE_BASELINE  a latents .npy of the same prompt / seed / steps (the chain's run): the gate is this run's
+                     latents bit-identical to it (or cos >= 0.9999), and its PNG >= 40 dB PSNR against this one's
+                     (MOSS_IMAGE_BASELINE_PNG, else the .npy's sibling .png)
 
 It skips when the checkpoint, the text rows or the VAE's directory are absent. Slow: the preload (112 s), the 8 steps
 (2 branches each) and the CPU reference.
@@ -39,7 +43,8 @@ def _env(name: str) -> str:
 
 
 def _psnr(a: np.ndarray, b: np.ndarray) -> float:
-    return float(10 * np.log10(1.0 / np.mean((a.astype(np.float64) - b.astype(np.float64)) ** 2)))
+    mse = float(np.mean((a.astype(np.float64) - b.astype(np.float64)) ** 2))
+    return float("inf") if mse == 0.0 else float(10 * np.log10(1.0 / mse))
 
 
 def test_the_full_npu_image() -> None:
@@ -58,14 +63,16 @@ def test_the_full_npu_image() -> None:
     if not ref_npy and not (vae_python and os.path.isfile(vae_python)):
         pytest.skip("MOSS_IMAGE_VAE: no python with torch / diffusers, and MOSS_IMAGE_REF: no CPU decode")
     steps = int(os.environ.get("MOSS_IMAGE_STEPS", "8"))
+    block = os.environ.get("MOSS_IMAGE_BLOCK", "chain")
+    baseline_npy = _env("MOSS_IMAGE_BASELINE")
     pos = np.load(os.path.join(text, "text_pos.npy"))
     neg = np.load(os.path.join(text, "text_neg.npy"))
     print(f"\nfull NPU: {SIZE} x {SIZE}, {steps} steps, CFG {MP.GUIDANCE}, negative skips {MP.SKIP_LAYERS}; "
-          f"text rows {pos.shape} / {neg.shape}")
+          f"block {block}; text rows {pos.shape} / {neg.shape}")
     t0 = time.perf_counter()
-    pipe = MP.ImagePipeline(path, height=SIZE, width=SIZE, steps=steps, text_pad=TEXT_PAD, vae="npu")
+    pipe = MP.ImagePipeline(path, height=SIZE, width=SIZE, steps=steps, text_pad=TEXT_PAD, vae="npu", block=block)
     t_pre = time.perf_counter() - t0
-    print(f"  pipeline: {t_pre:.1f} s (preloaded {pipe.chain.blobs.bytes / 2**30:.2f} GiB), joint {pipe.tokens} tokens")
+    print(f"  pipeline: {t_pre:.1f} s (preloaded {pipe.preload_bytes() / 2**30:.2f} GiB), joint {pipe.tokens} tokens")
     t0 = time.perf_counter()
     latents, timings = pipe.sample(pos, neg, seed=42)
     t_sample = time.perf_counter() - t0
@@ -73,6 +80,8 @@ def test_the_full_npu_image() -> None:
     os.makedirs(out, exist_ok=True)
     np.save(os.path.join(out, "latents_full_npu.npy"), latents)
     print(f"  sampling: {t_sample:.2f} s ({steps} steps x 2 branches); a forward {np.median(forwards):.1f} ms")
+    if block == "m2":
+        print(f"  m2: a forward's layers {pipe._last_layers:.1f} ms of its {pipe._last_ms:.1f}")
     t_vae_load = pipe.load_vae()
     image = pipe.decode(latents, out_png=os.path.join(out, "full_npu.png"))
     t_vae = pipe.timings["vae_decode"]
@@ -88,10 +97,29 @@ def test_the_full_npu_image() -> None:
     psnr = _psnr(image, ref)
     print(f"  PSNR vs the CPU decoder: {psnr:.2f} dB")
     assert psnr >= 35.0, psnr
+    cos, max_diff = None, None
+    if baseline_npy:
+        base = np.load(baseline_npy).astype(np.float32)
+        assert base.shape == latents.shape, (base.shape, latents.shape)
+        max_diff = float(np.max(np.abs(base - latents)))
+        cos = float(np.sum(base.ravel() * latents.ravel()) /
+                    (np.linalg.norm(base) * np.linalg.norm(latents)))
+        print(f"  latents vs {baseline_npy}: max|d| {max_diff:.3e}, cos {cos:.7f}")
+        assert max_diff == 0.0 or cos >= 0.9999, (max_diff, cos)
+        base_png = _env("MOSS_IMAGE_BASELINE_PNG") or os.path.splitext(baseline_npy)[0] + ".png"
+        if os.path.isfile(base_png):
+            from PIL import Image
+
+            a = np.asarray(Image.open(base_png), np.float32) / 255.0
+            b = np.asarray(Image.open(out + "/full_npu.png"), np.float32) / 255.0
+            psnr_base = _psnr(a, b)
+            print(f"  PNG vs {base_png}: {psnr_base:.2f} dB")
+            assert psnr_base >= 40.0, psnr_base
     report = {"prompt": PROMPT, "size": SIZE, "steps": steps, "seed": 42, "preload_s": t_pre,
               "sampling_s": t_sample, "forward_ms": float(np.median(forwards)), "vae_load_s": t_vae_load,
               "vae_s": t_vae, "text_s": float(os.environ.get("MOSS_IMAGE_TEXT_S", "0")),
-              "per_image_s": t_sample + t_vae, "psnr_db": psnr,
+              "per_image_s": t_sample + t_vae, "psnr_db": psnr, "block": block,
+              "latents_max_diff": max_diff, "latents_cos": cos,
               "png": os.path.join(out, "full_npu.png")}
     with open(os.path.join(out, "full_npu.json"), "w") as f:
         json.dump(report, f, indent=1)

@@ -57,7 +57,7 @@ def test_the_first_image() -> None:
     t0 = time.perf_counter()
     pipe = MP.ImagePipeline(path, height=SIZE, width=SIZE, steps=steps, text_pad=TEXT_PAD)
     t_pre = time.perf_counter() - t0
-    bytes_ = pipe.chain.blobs.bytes if pipe.chain.blobs is not None else 0
+    bytes_ = pipe.preload_bytes()
     print(f"  pipeline: {t_pre:.1f} s (preloaded {bytes_ / 2**30:.2f} GiB of images), joint {pipe.tokens} tokens "
           f"({pipe.video} video + {TEXT_PAD} text)")
     t0 = time.perf_counter()
