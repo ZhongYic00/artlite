@@ -7,10 +7,11 @@ down's A as bfp16 panels directly. The attention is not a segment: its C enters 
 ``AttnOperator``'s port); the host's fallback here computes it from the chain's own qkv (`dit_chain`'s interface: the
 per-head norm of the 128, the DiT's rotate-half, softmax over bfp16 operands).
 
-The attention is the eighth dispatch (`moss_attn.BlockAttention`: the real MHA-24 decode design driven at the positions
-past the chunk's cache, see its docstring): it reads the qkv segment's rows and writes the o's A, so it sits between
-``qkv`` and ``o`` and its own ms are the chain's (``attention``). The host's arithmetic (`attention`) stays as the
-reference the tests judge the device by. The residual adds are the host's
+The attention is the eighth dispatch: the block's MHA-24 at the qkv segment's rows, writing the o's A, so it sits
+between ``qkv`` and ``o`` and its own ms are the chain's (``attention``). Two forms: the decode design driven past the
+chunk's cache (`moss_attn.BlockAttention`: 128 passes of 4 rows, the default) and the prefill form
+(`moss_attn_chunk.ChunkAttention`: one dispatch of the prep and three attentions, 8 passes of 64 queries; ``Chain(attention="chunk")``
+and a3-3's numbers). The host's arithmetic (`attention`) stays as the reference the tests judge the device by. The residual adds are the host's
 (``adaln.gate_res``'s arithmetic, one bf16 rounding), because the GEMMs' gate multiplies only.
 
 The weights are synthetic (no MOSS-Image checkpoint on this machine): random bf16 tensors at the image's (padded)
@@ -31,6 +32,7 @@ from ..operators.fused.operator import FusedOperator
 from ..prefill.norm.prefill_norm import PrefillNormOperator
 from . import adaln
 from . import moss_attn as MA
+from . import moss_attn_chunk as Ca
 from . import moss_driver as DR
 from . import moss_image as MI
 from . import moss_plan as P
@@ -203,7 +205,7 @@ class Chain:
 
     SEGMENTS = ("patch_embed", "norm1", "qkv", "attention", "o", "norm2", "gate_up", "down")
 
-    def __init__(self, tokens: int = TOKENS, seed: int = 11) -> None:
+    def __init__(self, tokens: int = TOKENS, seed: int = 11, attention: str = "decode") -> None:
         self.tokens = tokens
         self.model = weights(seed)
         self.img, self.blob = pack(self.model["w"])
@@ -218,7 +220,9 @@ class Chain:
         self.fused["o"].get_buffer("Gate")[:] = gate_arg(self.ops["o"], self.side[2, :P.D_MODEL])
         self.fused["down"].get_buffer("Gate")[:] = gate_arg(self.ops["down"], self.side[5, :P.D_MODEL])
         self.x = x_panels(self.model["x128"])
-        self.attn = MA.BlockAttention(tokens)  # (the block's attention: the MHA-24 decode design, real heads)
+        assert attention in ("decode", "chunk"), attention
+        self.attn_form = attention  # (the block's attention: the decode form (4-row passes) or the chunk form)
+        self.attn = MA.BlockAttention(tokens) if attention == "decode" else Ca.ChunkAttention(tokens)
         self.angles = adaln.rope_angles(2, 240, 32)  # (the joint sequence's phases: h * w + text = 512 tokens)
         self.q3b = None  # (the attention's C panels)
         self.injected = False  # (the C given as an input port, not the device's own attention)
@@ -272,9 +276,10 @@ class Chain:
         self.segment("norm1", {"H1": out["H1"]})
         out["H2"] = self.value("norm1", "H2")
         self.segment("qkv", {"H2": out["H2"]})
-        out["Q3"] = q3 = self.value("qkv", "Q3")
+        out["Q3"] = q3 = self.value("qkv", "Q3")  # (bf16 rows: the attention's operand stream)
         if not self.injected:  # (the device attention: the qkv's q and raw k, the chunk's own cache)
-            self.q3b = self.device_attention(np.asarray(q3, np.float32).reshape(self.tokens, 3 * P.D_MODEL))
+            self.q3b = self.device_attention(q3 if self.attn_form == "chunk" else
+                                             np.asarray(q3, np.float32).reshape(self.tokens, 3 * P.D_MODEL))
         out["Q3b"] = q3b = self.q3b
         self.segment("o", {"Q3b": q3b})
         out["H3"] = h3 = self.value("o", "H3")
@@ -319,13 +324,20 @@ class Chain:
         """The block's attention on the NPU at the chain's qkv rows: the chunk's K / V into the cache, then the 128
         passes of four rows (the chain's per-head norm weight and the chunk's angles); the o's A panels."""
         t0 = time.perf_counter()
-        k, v = q3[:, P.D_MODEL:2 * P.D_MODEL], q3[:, 2 * P.D_MODEL:]
-        self.attn.cache(k, v, self.model["w"]["qkn"], self.angles)
-        r = self.attn.run(q3, self.model["w"]["qkn"], self.angles)
-        self.o_rows = r["o"]
-        if self._record:  # (the attention's step: the cache's build + the 128 passes' dispatches, host side)
+        if self.attn_form == "decode":
+            k, v = q3[:, P.D_MODEL:2 * P.D_MODEL], q3[:, 2 * P.D_MODEL:]
+            self.attn.cache(k, v, self.model["w"]["qkn"], self.angles)  # (the chunk's K / V into the cache, the host's)
+            r = self.attn.run(q3, self.model["w"]["qkn"], self.angles)
+            self.o_rows = r["o"]
+            a = attention_input(r["o"])  # (the o's A: bf16 rows to bfp16 panels)
+        else:  # (the prefill form writes the o's A itself: the panels, no round trip)
+            r = self.attn.run(q3, self.model["w"]["qkn"], self.angles, rows=not self._record)
+            if r["o"] is not None:
+                self.o_rows = r["o"]
+            a = r["a"]
+        if self._record:  # (the attention's step: the cache's build + the 128 passes' or the one dispatch, host side)
             self.attn_ms.append((time.perf_counter() - t0, time.perf_counter() - t0, r["passes"]))
-        return attention_input(r["o"])
+        return a
 
     def attention(self, q3: np.ndarray) -> np.ndarray:
         """The host's attention at the chain's own qkv rows (the prefill operator's interface: the per-head norm of
