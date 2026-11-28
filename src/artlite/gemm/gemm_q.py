@@ -194,8 +194,8 @@ class GemmQOperator(ArtcOperator):
         gate), each part on its half of A (K columns each: the two regions' inputs side by side, 2 K in all); C = bf16
         act(first part's C tile) times the second's (``act``: the gate / up activation), one C object per pair. ``qt``: a
         ``decode.image.Region.qt`` region's blocks (``geometry.Geometry.qt``: row tiles in groups sharing their last
-        chunk's tile, a pass a group's; ``region_rt``: a column's tiles). ``act`` "situ" (Inkling's experts, GemmQd: C
-        = situ(gate, up), ``kmath.situ``): its linear beta ``situ_lb``.
+        chunk's tile, a pass a group's; ``region_rt``: a column's tiles). ``act`` "situ" (Inkling's experts and MOSS-Image's DiT: C
+        = situ(gate, up), ``kmath.situ``, GemmQ and GemmQd): its linear beta ``situ_lb``.
         ``gate``: a DiT's AdaLN gate (``GemmSpec.gate``): after its MAC, each pass's C tile (n channels, the passes n
         output columns apart) is multiplied by the pass's per-channel gate, bf16 ``(gate_n,)``, the GEMM's fourth
         runtime argument (the step's side buffer, written every step: ``x + sub(x) * gate``'s sub(x) * gate); a plain
@@ -324,7 +324,10 @@ class GemmQOperator(ArtcOperator):
         A, B, C, ``acc`` and ``st``, the SiLU scratch; a GELU epilogue's table copies ``lut``, ``lutb`` (``kmath.act``'s
         two). get_mlir_artifact asserts its buffer types against this."""
         m = g.m
-        lut = (1 if (g.silu and g.act != "silu") or g.dual else 0, kmath.TABLES[g.act].table_words().nbytes)
+        # (situ: kmath.situ's rational form, no table: the lut buffers count 0)
+        lut = (1 if (g.silu and g.act not in ("silu", "situ")) or g.dual else 0,
+               kmath.TABLES[g.act].table_words().nbytes if g.act in kmath.TABLES
+               else kmath.TABLES["silu"].table_words().nbytes)
         gate_n = {"G": (1, g.gate_col * 2)} if g.gate else {}  # (a column's own channels, the fifo's one object)
         if g.pair:
             return {**gate_n, "A": (2, m * 72), "B": (B_DEPTH, 4 * g.b_l1_words),
@@ -514,9 +517,10 @@ class GemmQOperator(ArtcOperator):
 
         p = self.p
         k_zero = Kernel(f"{p}_zerof" if self.c_pairs else f"{p}_zero", "kernel.o", [acc_ty])
-        gelu = self.silu and self.act != "silu"  # (a GELU form: its table's two copies, ``kmath.TABLES``)
-        assert self.act != "situ", "situ: GemmQd's"
-        lut_ty = np.ndarray[(kmath.TABLES[self.act].table_words().size,), np.dtype[np.uint32]]
+        # (a GELU form: its table's two copies, ``kmath.TABLES``; situ: no table, its kernel is the template's own)
+        gelu = self.silu and self.act not in ("silu", "situ")
+        lut_ty = np.ndarray[((kmath.TABLES[self.act].table_words().size if self.act in kmath.TABLES
+                              else kmath.TABLES["silu"].table_words().size),), np.dtype[np.uint32]]
         k_silu = Kernel(f"{p}_{self.act}", "kernel.o", [acc_ty, C_l1_ty, st_ty, *([lut_ty] * 2 if gelu else [np.int32]),
                                                          *[np.int32] * (self.c_parts - 1)]) if self.silu else None
         dual = bool(self.dual)
