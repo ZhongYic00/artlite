@@ -59,12 +59,13 @@ def _col_bytes(rows_per_col: int, K: int) -> int:
     return (rows_per_col // P.ROWT) * (-(-K // KC)) * TILE_BYTES
 
 
-def _gemm(K: int, N: int, rows_per_col: int, passes: int, out_step: int, out_base: int, *, gate: bool = False,
-          silu: bool = False, act: str = "silu") -> GemmQOperator:
+def _gemm(K: int, N: int, rows_per_col: int, passes: int, out_step: int, out_base: int, *, m: int = TOKENS,
+          gate: bool = False, silu: bool = False, act: str = "silu") -> GemmQOperator:
     """A projection as the prefill GEMM the image's tiles pin: ``out_base`` a column's first output column (rows of
-    8 channels), ``out_step`` a pass's step (64 for a plain C, 32 for the gate up's 64-row passes)."""
+    8 channels), ``out_step`` a pass's step (64 for a plain C, 32 for the gate up's 64-row passes); ``m``: the chain's
+    token rows (the joint sequence's)."""
     out_cols = [[out_base * c + out_step * p for p in range(passes)] for c in range(P.COLS)]
-    kw = {"fmt": "BFP16", "rows": P.ROWT, "M": TOKENS, "K": K, "N": N, "tile_bytes": TILE_BYTES,
+    kw = {"fmt": "BFP16", "rows": P.ROWT, "M": m, "K": K, "N": N, "tile_bytes": TILE_BYTES,
               "col_bytes": _col_bytes(rows_per_col, K), "passes": passes, "out_cols": out_cols, "kc": KC,
               "tiles": P.ROWT, "nrows": 4}
     if gate:
@@ -75,15 +76,17 @@ def _gemm(K: int, N: int, rows_per_col: int, passes: int, out_step: int, out_bas
 
 
 def operators(tokens: int = TOKENS) -> dict[str, object]:
-    """The seven segments' operators (the projections' geometry is `moss_plan`'s, verified by `moss_image`)."""
+    """The seven segments' operators (the projections' geometry is `moss_plan`'s, verified by `moss_image`); ``tokens``
+    the chain's token rows (the GEMMs' M and the norms' T)."""
+    m = tokens
     return {
         "patch_embed": _gemm(P.PATCH_EMBED.k_padded, P.PATCH_EMBED.n_padded, P.PATCH_EMBED.n_per_col,
-                             DR.PASSES["patch_embed"], 64, 384),
-        "qkv": _gemm(P.QKV.k_padded, P.QKV.n_padded, P.QKV.n_per_col, DR.PASSES["qkv"], 64, 1152),
-        "o": _gemm(P.O_PROJ.k_padded, P.O_PROJ.n_padded, P.O_PROJ.n_per_col, DR.PASSES["o"], 64, 384, gate=True),
+                             DR.PASSES["patch_embed"], 64, 384, m=m),
+        "qkv": _gemm(P.QKV.k_padded, P.QKV.n_padded, P.QKV.n_per_col, DR.PASSES["qkv"], 64, 1152, m=m),
+        "o": _gemm(P.O_PROJ.k_padded, P.O_PROJ.n_padded, P.O_PROJ.n_per_col, DR.PASSES["o"], 64, 384, m=m, gate=True),
         "gate_up": _gemm(P.GATE_UP.k_padded, P.DOWN.k_padded, P.GATE_UP.n_per_col, DR.PASSES["gate_up"], 32, 1024,
-                         silu=True, act="situ"),  # (N: the C's 8 192 output channels, the down's K)
-        "down": _gemm(P.DOWN.k_padded, P.DOWN.n_padded, P.DOWN.n_per_col, DR.PASSES["down"], 64, 384, gate=True),
+                         m=m, silu=True, act="situ"),  # (N: the C's 8 192 output channels, the down's K)
+        "down": _gemm(P.DOWN.k_padded, P.DOWN.n_padded, P.DOWN.n_per_col, DR.PASSES["down"], 64, 384, m=m, gate=True),
         "norm1": PrefillNormOperator(T=tokens, add=False, E=P.D_MODEL, eps=EPS, cols=8, shift=True),
         "norm2": PrefillNormOperator(T=tokens, add=False, E=P.D_MODEL, eps=EPS, cols=8, shift=True),
     }
@@ -179,7 +182,7 @@ def load(fused: dict[str, FusedOperator], img: MI.MossImage, blob: bytes,
 TIME_HALF = 128  # (the sinusoid's half width: the config's freq_dim 256)
 CHECKPOINT_RUNTIME = ("video_embedder.bias", "time_embedding.0.weight", "time_embedding.0.bias",
                       "time_embedding.2.weight", "time_embedding.2.bias", "shared_block_modulation.weight",
-                      "shared_block_modulation.bias")
+                      "shared_block_modulation.bias")  # (the runtime-side tensors: `real_weights`' bias and the step's)
 
 
 def _linear(x: np.ndarray, w: np.ndarray, b: np.ndarray) -> np.ndarray:
@@ -194,16 +197,30 @@ def sinusoid(timestep: float, half: int = TIME_HALF) -> np.ndarray:
     return np.concatenate([np.cos(phase), np.sin(phase)]).astype(np.float32)
 
 
-def step_modulation(path: str, timestep: float = 0.5) -> np.ndarray:
-    """The step's ``mod[6][D_MODEL]`` from the checkpoint: the fp32 sinusoid -> the time MLP (bf16, SiLU between) ->
-    ``shared_block_modulation`` -> the six slots, bf16 (the official forward's ``mod``)."""
-    t = MI.checkpoint_tensors(path, CHECKPOINT_RUNTIME)
+def time_embedding(path: str, timestep: float = 0.5) -> np.ndarray:
+    """The step's time MLP output (D_MODEL, bf16 values): the fp32 sinusoid -> ``time_embedding.0`` (SiLU) ->
+    ``time_embedding.2``, the official forward's ``time`` (``.float()`` there)."""
+    t = MI.checkpoint_tensors(path, CHECKPOINT_RUNTIME[:5])
     emb = adaln.bf(sinusoid(timestep))
     h = _linear(emb, t["time_embedding.0.weight"], t["time_embedding.0.bias"])
     h = adaln.bf(h * (1.0 / (1.0 + np.exp(-h))))  # (SiLU, bf16 out)
-    time = _linear(h, t["time_embedding.2.weight"], t["time_embedding.2.bias"])
-    mod = _linear(time, t["shared_block_modulation.weight"], t["shared_block_modulation.bias"])
-    return mod.reshape(P.MOD_SLOTS, P.D_MODEL)
+    return _linear(h, t["time_embedding.2.weight"], t["time_embedding.2.bias"])
+
+
+def step_modulation(path: str, timestep: float = 0.5) -> np.ndarray:
+    """The step's ``mod[6][D_MODEL]`` from the checkpoint: the time MLP -> ``shared_block_modulation`` -> the six slots,
+    bf16 (the official forward's ``mod``)."""
+    t = MI.checkpoint_tensors(path, ("shared_block_modulation.weight", "shared_block_modulation.bias"))
+    return _linear(time_embedding(path, timestep), t["shared_block_modulation.weight"],
+                   t["shared_block_modulation.bias"]).reshape(P.MOD_SLOTS, P.D_MODEL)
+
+
+def head_modulation(path: str, timestep: float = 0.5) -> np.ndarray:
+    """The step's head modulation (2, D_MODEL) bf16: the time MLP -> ``video_head_modulation`` (the final norm's
+    scale and shift)."""
+    t = MI.checkpoint_tensors(path, ("video_head_modulation.weight", "video_head_modulation.bias"))
+    return _linear(time_embedding(path, timestep), t["video_head_modulation.weight"],
+                   t["video_head_modulation.bias"]).reshape(2, P.D_MODEL)
 
 
 def real_weights(path: str, layer: int = 0, timestep: float = 0.5) -> dict:
@@ -263,6 +280,24 @@ def values(panel: np.ndarray, cols: int, tokens: int = TOKENS) -> np.ndarray:
 
 # ---- the chain ------------------------------------------------------------------------------------------------------
 
+class Blobs:
+    """Every layer's packed image and its four gammas in host memory (5.5 GB): the 42-block walk's swap is a copy into
+    the chain's W buffers (no checkpoint read, no repack)."""
+
+    def __init__(self, path: str, layers: int = P.LAYERS) -> None:
+        self.path = path
+        self.images = [MI.from_file(path, layer) for layer in range(layers)]
+        self.gammas = [layer_norms(path, layer) for layer in range(layers)]
+
+    def layer(self, layer: int) -> tuple[MI.MossImage, bytes, dict[str, np.ndarray]]:
+        return (*self.images[layer], self.gammas[layer])
+
+    @property
+    def bytes(self) -> int:
+        """The packed images' bytes (5.5 GB for the model's 42 layers)."""
+        return sum(len(blob) for _, blob in self.images)
+
+
 class Chain:
     """The block's seven segments on the device: the weights' image loaded, the step's side buffer placed, and the
     host's chain (each dispatch's C copied to the next's A, the two residuals added)."""
@@ -281,17 +316,16 @@ class Chain:
         parallel_compile.compile_all(list(self.fused.values()))
         self.img.verify()
         load(self.fused, self.img, self.blob)
-        self.side = side_buffer(self.model["mod"], self.model["w"]["n1"], self.model["w"]["n2"])
-        for name, row in (("norm1", 0), ("norm2", 3)):
-            self.fused[name].get_buffer("G")[:] = self.side[row + 1, :P.D_MODEL]
-            self.fused[name].get_buffer("T")[:] = self.side[row, :P.D_MODEL]
-        self.fused["o"].get_buffer("Gate")[:] = gate_arg(self.ops["o"], self.side[2, :P.D_MODEL])
-        self.fused["down"].get_buffer("Gate")[:] = gate_arg(self.ops["down"], self.side[5, :P.D_MODEL])
+        self._side()
         self.x = x_panels(self.model["x128"]) if "x128" in self.model else None
         assert attention in ("decode", "chunk"), attention
         self.attn_form = attention  # (the block's attention: the decode form (4-row passes) or the chunk form)
         self.attn = MA.BlockAttention(tokens) if attention == "decode" else Ca.ChunkAttention(tokens)
-        self.angles = adaln.rope_angles(2, 240, 32)  # (the joint sequence's phases: h * w + text = 512 tokens)
+        self.angles = adaln.rope_angles(2, 240, 32)  # (the synthetic chain: h * w = 480 video rows and 32 text's)
+        self.valid = tokens  # (the token stream's real rows: the joint sequence's video then text; the rest padding)
+        self.layer = 0  # (the layer in the chain's W buffers)
+        self.blobs = None  # (every layer's packed image in host memory, `preload`: a swap is a copy)
+
         self.q3b = None  # (the attention's C panels)
         self.injected = False  # (the C given as an input port, not the device's own attention)
         self.o_rows = None  # (the device attention's rows, the last pass)
@@ -306,20 +340,55 @@ class Chain:
         model (`timestep`'s modulation) and `moss_image.from_file`'s image."""
         return cls(attention=attention, model=real_weights(path, layer, timestep), image=MI.from_file(path, layer))
 
-    def set_layer(self, layer: int, path: str) -> None:
-        """A layer's weights into the chain's buffers (the 42-block walk's swap): its four projections' image, its two
-        norms' gammas folded with the (shared) step modulation, its q / k gammas. The patch embed is the model's
-        shared video embedder: it stays."""
-        img, blob = MI.from_file(path, layer)
+    def set_layer(self, layer: int, path: str | None = None) -> None:
+        """A layer's weights into the chain's buffers (the 42-block walk's swap): its four projections' image (the
+        preloaded bytes when `preload` ran and no ``path`` is given: a copy), its two norms' gammas folded with the
+        step modulation, its q / k gammas. The patch embed is the model's shared video embedder: it stays."""
+        self.load_layer(layer, path)
+
+    def preload(self, path: str, layers: int = P.LAYERS) -> Blobs:
+        """Every layer's packed image and gammas in host memory: the walk's swap is then `load_layer`'s copy."""
+        self.blobs = Blobs(path, layers)
+        return self.blobs
+
+    def load_layer(self, layer: int, path: str | None = None) -> None:
+        """A layer's weights and gammas in place: the preloaded image (`preload`: a copy) or the checkpoint's image
+        (``path``) into the chain's own W buffers, its two norms' gammas folded with the step modulation, its q / k
+        gammas."""
+        if self.blobs is not None and path is None:
+            img, blob, st = self.blobs.layer(layer)
+        else:
+            if path is None:
+                raise ValueError("a layer's weights: preload the checkpoint first or give its path")
+            img, blob = MI.from_file(path, layer)
+            st = layer_norms(path, layer)
         load(self.fused, img, blob, names=("qkv", "o", "gate_up", "down"))
-        st = layer_norms(path, layer)
         prefix = f"layers.{layer}."
-        self.model["w"]["n1"], self.model["w"]["n2"] = st[prefix + "norm1.weight"], st[prefix + "norm2.weight"]
-        self.model["w"]["qkn"], self.model["w"]["knn"] = st[prefix + "q_norm.weight"], st[prefix + "k_norm.weight"]
-        self.side = side_buffer(self.model["mod"], self.model["w"]["n1"], self.model["w"]["n2"])
+        w = self.model["w"]
+        w["n1"], w["n2"] = st[prefix + "norm1.weight"], st[prefix + "norm2.weight"]
+        w["qkn"], w["knn"] = st[prefix + "q_norm.weight"], st[prefix + "k_norm.weight"]
+        self.layer = layer
+        self._side()
+
+    def set_step(self, mod: np.ndarray) -> None:
+        """A step's modulation (`mod` (6, D_MODEL), the checkpoint's ``shared_block_modulation`` of its timestep) into the
+        side buffer and the gates: the layer in the buffers keeps its folded norms."""
+        self.model["mod"] = np.asarray(mod, np.float32).reshape(P.MOD_SLOTS, P.D_MODEL)
+        self._side()
+
+    def _side(self) -> None:
+        """The side buffer's rows (`side_buffer`) and the segments that read them: the norms' folds and the gates."""
+        w = self.model["w"]
+        self.side = side_buffer(self.model["mod"], w["n1"], w["n2"])
         for name, row in (("norm1", 0), ("norm2", 3)):
             self.fused[name].get_buffer("G")[:] = self.side[row + 1, :P.D_MODEL]
             self.fused[name].get_buffer("T")[:] = self.side[row, :P.D_MODEL]
+        self._gates()
+
+    def _gates(self) -> None:
+        """The two gated GEMMs' gate rows (`gate_arg`)."""
+        self.fused["o"].get_buffer("Gate")[:] = gate_arg(self.ops["o"], self.side[2, :P.D_MODEL])
+        self.fused["down"].get_buffer("Gate")[:] = gate_arg(self.ops["down"], self.side[5, :P.D_MODEL])
 
     def gammas(self) -> tuple[np.ndarray, np.ndarray]:
         """The attention's q and k per-head gammas (the checkpoint's distinct ones; the synthetic model's one)."""
@@ -346,6 +415,13 @@ class Chain:
 
     def value(self, name: str, buf: str) -> np.ndarray:
         return self.fused[name].get_buffer(buf).copy()
+
+    def embed(self, x: np.ndarray) -> np.ndarray:
+        """The video rows' first segment: the patch embed's C (tokens, D_MODEL) with the video embedder's bias.
+        ``x``: the latents' panels as `x_panels` builds them (a joint stream's text rows are overwritten after)."""
+        self.fused["patch_embed"].get_buffer("X")[:] = np.asarray(x, mlbf).reshape(-1)
+        self.segment("patch_embed")
+        return self.biased(self.value("patch_embed", "H1")).reshape(self.tokens, P.D_MODEL)
 
     def biased(self, h1: np.ndarray) -> np.ndarray:
         """The patch embed's C with the video embedder's bias (``model["bias"]``; the block's GEMMs have none): the
@@ -435,11 +511,11 @@ class Chain:
         if self.attn_form == "decode":
             k, v = q3[:, P.D_MODEL:2 * P.D_MODEL], q3[:, 2 * P.D_MODEL:]
             self.attn.cache(k, v, kg, self.angles)  # (the chunk's K / V into the cache, the host's)
-            r = self.attn.run(q3, (qg, kg), self.angles)
+            r = self.attn.run(q3, (qg, kg), self.angles)  # (the decode form's cache is the chunk's 512)
             self.o_rows = r["o"]
             a = attention_input(r["o"])  # (the o's A: bf16 rows to bfp16 panels)
         else:  # (the prefill form writes the o's A itself: the panels, no round trip)
-            r = self.attn.run(q3, (qg, kg), self.angles, rows=not self._record)
+            r = self.attn.run(q3, (qg, kg), self.angles, self.valid, rows=not self._record)
             if r["o"] is not None:
                 self.o_rows = r["o"]
             a = r["a"]

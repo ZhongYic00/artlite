@@ -1,0 +1,190 @@
+"""MOSS-Image's sampling on the NPU: the joint sequence's 42-block pass, the CFG branches, and the official Euler.
+
+The official pipeline (`pipeline_moss_image.py`) draws one sample per prompt: text encoder -> text projection ->
+`cat(video, text)` -> 42 blocks -> head -> the latents, denoised by `MOSSImageScheduler` at CFG 3.0 with the negative
+branch's block 22 skipped (two forwards a step), the initial noise fp32, the Euler update fp32, the VAE fp32.
+
+Here the pass is `Chain`'s: the video rows (the patch embed's C, the video embedder's bias added) and the text rows
+(`moss_stream.TextProjection`) are one token stream of ``T`` rows, the attention one chunk over all of it with the
+branch's real rows as ``valid`` (the text padded to a 64-row multiple, whose rows are masked keys and dropped
+outputs); every layer's weights go into the chain's W buffers before its pass (`Chain.preload`'s bytes), the step's
+modulation into its side buffer. The head reads the video rows only.
+
+The sequence is the model's: one chunk of ``H/16 * W/16`` video rows plus the text's — the attention's cache is the
+whole chunk (the design's 64-query passes over it, up to 64 passes: 4096 tokens), so a 1024 x 1024 frame's 4096 video
+rows alone reach the design's chunk ceiling and take its text's rows past it: this pipeline draws 512 x 512 (`T`
+1088 with 64 text rows) and reports what a larger frame would need.
+"""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Callable
+
+import numpy as np
+
+from . import moss_chain as MC
+from . import moss_image as MI
+from . import moss_plan as P
+from . import moss_stream as ST
+
+Progress = Callable[[int, dict[str, float]], None]  # (a sampling step's index and the timings so far)
+
+STEPS = 4  # (the official's bar for a few-step run; 50 is its default)
+GUIDANCE = 3.0
+SKIP_LAYERS = (22,)  # (the negative branch's skipped block, zero-based)
+SHIFT = 5.0  # (the scheduler config's shift)
+TRAINING_SHIFT = 1.0
+TOTAL_TIMESTEPS = 1000
+
+
+# ---- the scheduler (the official MOSSImageScheduler -> FlowMatchEulerDiscreteScheduler, fp32 numpy) ----------------
+
+def sigma_grid(count: int, shift: float, total: int = TOTAL_TIMESTEPS) -> np.ndarray:
+    """``grid``: the shifted, evenly spaced training-time sigmas (the training project's V2 schedule)."""
+    lower = shift / (total + shift - 1)
+    values = np.linspace(1.0, lower, count, dtype=np.float64)
+    return shift * values / (1.0 + (shift - 1.0) * values)
+
+
+def sigmas(steps: int, shift: float = SHIFT, training_shift: float = TRAINING_SHIFT,
+           total: int = TOTAL_TIMESTEPS) -> np.ndarray:
+    """The scheduler's sigmas for ``steps`` (`MOSSImageScheduler.set_timesteps`): the requested grid snapped to the
+    training grid's nearest values, consecutive duplicates dropped, then the Euler's last sigma 0."""
+    want = sigma_grid(steps, shift)
+    training = sigma_grid(total, training_shift)[::-1]  # (ascending: 0 .. 1)
+    upper = np.clip(np.searchsorted(training, want), 0, total - 1)
+    lower = np.maximum(upper - 1, 0)
+    nearest = np.where(np.abs(want - training[lower]) <= np.abs(training[upper] - want), lower, upper)
+    snapped = training[nearest]
+    keep = np.r_[True, snapped[1:] != snapped[:-1]]  # (``unique_consecutive``: the order kept, as the scheduler's)
+    return np.concatenate((snapped[keep], [0.0]))
+
+
+def timesteps(sigmas_: np.ndarray, total: int = TOTAL_TIMESTEPS) -> np.ndarray:
+    """The scheduler's timesteps (the sigmas without the last, times the training steps)."""
+    return sigmas_[:-1] * total
+
+
+def euler(latents: np.ndarray, velocity: np.ndarray, sigma: float, sigma_next: float) -> np.ndarray:
+    """One Euler step of the flow: ``x + (sigma_next - sigma) v``, fp32."""
+    return latents + (sigma_next - sigma) * velocity
+
+
+# ---- the frame and the latents ---------------------------------------------------------------------------------------
+
+def patchify(latents: np.ndarray, height: int, width: int) -> np.ndarray:
+    """The DiT's input rows: a frame's latent (1, 128, H, W) -> (H*W, 128), the model's flatten(2).transpose(1, 2)."""
+    c = latents.shape[1]
+    assert latents.shape == (1, c, height // ST.LATENT, width // ST.LATENT), latents.shape
+    return np.ascontiguousarray(latents[0].reshape(c, -1).T)
+
+
+def unpatchify(rows: np.ndarray, height: int, width: int) -> np.ndarray:
+    """The head's rows back to the VAE's latent: (H*W, 128) -> (1, 128, H, W) (the model's sample transpose/reshape)."""
+    h, w = height // ST.LATENT, width // ST.LATENT
+    return rows.T.reshape(1, -1, h, w)
+
+
+# ---- the pipeline ----------------------------------------------------------------------------------------------------
+
+class ImagePipeline:
+    """The DiT's joint pass and the sampling loop: text rows in, the latents out (the VAE is decoded elsewhere)."""
+
+    def __init__(self, path: str, *, height: int = 512, width: int = 512, steps: int = STEPS,
+                 guidance: float = GUIDANCE, skip_layers: tuple[int, ...] = SKIP_LAYERS, text_pad: int = 64,
+                 timestep: float = 0.5, preload: bool = True) -> None:
+        """``text_pad``: the text rows the joint sequence carries (a 64-row multiple, the attention's cache group); a
+        longer prompt needs a rebuild. ``preload``: every layer's image bytes in host memory (5.5 GB)."""
+        self.path = path
+        self.height, self.width = height, width
+        self.video = ST.image_tokens(height, width)
+        assert text_pad % 64 == 0 and text_pad > 0, text_pad
+        self.text_pad = text_pad
+        self.tokens = self.video + text_pad  # (the joint sequence's rows)
+        assert self.tokens <= 64 * 64, (self.tokens, "the attention's design holds 4096 tokens")
+        self.steps, self.guidance, self.skip_layers = steps, guidance, tuple(skip_layers)
+        self.model = MC.real_weights(path, 0, timestep)
+        self.text = ST.TextProjection(path)
+        self.head = ST.Head(path)
+        self.chain = MC.Chain(self.tokens, attention="chunk", model=self.model,
+                              image=MI.from_file(path, 0))
+        if preload:
+            self.chain.preload(path)
+        self.timings: dict[str, float] = {}
+
+    # ---- one branch's forward
+
+    def forward(self, latents: np.ndarray, text_rows: np.ndarray, valid: int, mod: np.ndarray,
+                head_mod: np.ndarray, *, skip_layers: tuple[int, ...] = (), record: bool = True) -> np.ndarray:
+        """One forward of the whole DiT on the current latents (1, 128, H, W) and the branch's text rows (``valid``
+        real rows of the joint stream): the velocity, bf16 values as (H*W, 128) fp32. ``mod`` (6, D_MODEL) and
+        ``head_mod`` (2, D_MODEL) the step's modulation."""
+        chain = self.chain
+        chain.set_step(mod)
+        chain.valid = valid
+        chain.angles = ST.joint_angles(self.height, self.width, valid - self.video, self.tokens)
+        chain._record = record
+        chain.ms = {}
+        chain.attn_ms = []
+        x128 = np.zeros((self.tokens, P.PATCH_EMBED.K), np.float32)  # (the video rows' latents; the text's are no input)
+        x128[:self.video] = patchify(latents, self.height, self.width)
+        stream = chain.embed(MC.x_panels(x128))
+        stream[self.video:] = text_rows[:self.tokens - self.video]  # (the text rows; the padding zero)
+        for layer in range(P.LAYERS):
+            chain.load_layer(layer)
+            if layer in skip_layers:
+                continue
+            out = chain._pass(None, stream=stream)
+            stream = np.asarray(out["H5"], np.float32).reshape(self.tokens, P.D_MODEL)
+        return self.head(stream[:self.video], head_mod)
+
+    # ---- the sampling loop
+
+    def sample(self, positive: np.ndarray, negative: np.ndarray, *, seed: int = 0, latents: np.ndarray | None = None,
+               progress: Progress | None = None) -> tuple[np.ndarray, dict[str, float]]:
+        """The images' latents: ``positive`` / ``negative`` the text encoder's rows (S, 4096, bf16 values) of the two
+        CFG branches. Returns the VAE's latent (1, 128, H, W) fp32 and the measured seconds per part."""
+        h, w = self.height // ST.LATENT, self.width // ST.LATENT
+        pos_len, neg_len = len(positive), len(negative)
+        assert max(pos_len, neg_len) <= self.text_pad, (pos_len, neg_len, self.text_pad)
+        pos_rows = self._text_rows(positive, pos_len)
+        neg_rows = self._text_rows(negative, neg_len)
+        sigmas_ = sigmas(self.steps)
+        times = timesteps(sigmas_)
+        if latents is None:
+            latents = np.random.default_rng(seed).standard_normal((1, ST.LATENT_CHANNELS, h, w)).astype(np.float32)
+        t = {}
+        t0 = time.perf_counter()
+        for i, timestep in enumerate(times):
+            ts = time.perf_counter()
+            mod = MC.step_modulation(self.path, float(timestep))
+            head_mod = MC.head_modulation(self.path, float(timestep))
+            cond = self.forward(latents, pos_rows, self.video + pos_len, mod, head_mod)
+            t[f"step{i}.cond_ms"] = self.pass_ms()
+            uncond = self.forward(latents, neg_rows, self.video + neg_len, mod, head_mod,
+                                  skip_layers=self.skip_layers)
+            t[f"step{i}.uncond_ms"] = self.pass_ms()
+            # (the CFG combination fp32, as the official: the positive and negative predictions, then the Euler)
+            velocity = unpatchify(uncond + self.guidance * (cond - uncond), self.height, self.width)
+            latents = euler(latents, velocity, float(sigmas_[i]), float(sigmas_[i + 1]))
+            t[f"step{i}"] = time.perf_counter() - ts
+            if progress is not None:
+                progress(i, t)
+        t["sampling"] = time.perf_counter() - t0
+        return latents, t
+
+    def _text_rows(self, hidden: np.ndarray, length: int) -> np.ndarray:
+        """The branch's text rows (``text_pad``, D_MODEL): the text projection of its ``length`` real rows, then zeros."""
+        rows = np.zeros((self.text_pad, P.D_MODEL), np.float32)
+        if length:
+            angles = ST.joint_angles(self.height, self.width, length, self.video + length)[self.video:]
+            rows[:length] = self.text(np.asarray(hidden, np.float32)[:length], angles[:length])
+        return rows
+
+    # ---- the measured pass
+
+    def pass_ms(self) -> float:
+        """The last forward's sum of its segments' step times (ms; the attention included)."""
+        steps = [r[0] for runs in self.chain.ms.values() for r in runs] + [r[0] for r in self.chain.attn_ms]
+        return float(sum(steps) * 1e3)

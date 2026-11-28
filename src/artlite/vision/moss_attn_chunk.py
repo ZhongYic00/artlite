@@ -52,7 +52,6 @@ A_BYTES = 9216  # (a cache object: 64 positions of one head's K or V, single bfp
 TOKENS = 512
 PG = 64  # (a cache group's positions: pages of a head's cache, `Shape.pg`)
 EPS = 1e-6
-PASSES = TOKENS // 64  # (64 queries a pass: 8)
 
 
 def layout() -> Layout:
@@ -77,13 +76,15 @@ def cs_rows(angles: np.ndarray) -> np.ndarray:
 
 
 class ChunkAttention:
-    """The block's attention of a 512-token chunk: the prep and the 3 heads' attentions, one dispatch."""
+    """The block's attention of a chunk of ``tokens`` (64-query passes over the chunk's cache): the prep and the
+    three heads' attentions, one dispatch. The DiT's joint sequence is one chunk (the video rows then the text's)."""
 
     def __init__(self, tokens: int = TOKENS) -> None:
         s, s1 = shape(), attn_shape()
-        assert tokens == TOKENS and tokens % s.pg == 0 and s.pg == PG
+        assert tokens % s.pg == 0 and s.pg == PG
         self.tokens = tokens
         self.groups = tokens // s.pg
+        self.passes = tokens // PG  # (64 queries a pass)
         self.kv_bytes = self.groups * s.group  # (one head's cache)
         self.prep = PA.PrepOperator(T=tokens, shape=s, layout=layout(), kv_bytes=self.kv_bytes, cs_positions=tokens,
                                     norm=True, eps=EPS)
@@ -102,7 +103,7 @@ class ChunkAttention:
 
     # ---- one chunk
 
-    def run(self, q3: np.ndarray, q_norm: np.ndarray, angles: np.ndarray, *, timing: int = 0,
+    def run(self, q3: np.ndarray, q_norm: np.ndarray, angles: np.ndarray, valid: int | None = None, *, timing: int = 0,
             rows: bool = True) -> dict:
         """The chunk's attention: ``q3`` the qkv rows (tokens, 3 * d_model: q | k | v, raw: the prep norms and rotates
         q and k and scales q), ``q_norm`` the heads' norm weight (hd, one for both, or the (2, hd) pair [q | k]: the
@@ -119,6 +120,8 @@ class ChunkAttention:
         qg, kg = norm_pair(q_norm)
         nw[:HD] = qg.reshape(-1)
         nw[HD:2 * HD] = kg.reshape(-1)
+        valid = self.tokens if valid is None else int(valid)
+        assert 0 < valid <= self.tokens, (valid, self.tokens)
         self.ms = []
         a, o = None, None
         for k in range(1 + timing):
@@ -127,9 +130,9 @@ class ChunkAttention:
             f.get_buffer("G")[:] = q3.reshape(-1)
             f.get_buffer("CS").view(np.uint8)[:] = cs.view(np.uint8).reshape(-1)
             f.get_buffer("NW").view(np.uint8)[:] = nw.view(np.uint8)
-            f.get_buffer("SEG").view(np.uint8)[:] = self.attns[0].set_seg((self.tokens,))
+            f.get_buffer("SEG").view(np.uint8)[:] = self.attns[0].set_seg((valid,))
             f.sync_inputs()
-            f.set_params(self.prep.params(0) | self.attns[0].set_params((self.tokens,)))
+            f.set_params(self.prep.params(0) | self.attns[0].set_params((valid,)))
             t1 = time.perf_counter()
             f()
             t2 = time.perf_counter()
@@ -141,7 +144,7 @@ class ChunkAttention:
             if k == 0 and rows:
                 o = np.asarray(bfp16.from_panels(a, self.tokens, DM), np.float32).reshape(self.tokens, DM)
                 self.o = o
-        return {"o": o if o is not None else self.o, "a": a, "passes": PASSES,
+        return {"o": o if o is not None else self.o, "a": a, "passes": self.passes,
                 "ms": float(np.median([m[1] for m in self.ms]) * 1e3) if self.ms else 0.0,
                 "step_ms": float(np.median([m[0] for m in self.ms]) * 1e3) if self.ms else 0.0}
 
