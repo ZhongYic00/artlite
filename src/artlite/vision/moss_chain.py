@@ -351,7 +351,10 @@ class Chain:
         """The patch embed's C with the video embedder's bias (``model["bias"]``; the block's GEMMs have none): the
         official Linear's, one bf16 rounding. The synthetic model has no bias (zeros would be the identity)."""
         b = self.model.get("bias")
-        return h1 if b is None else adaln.bf(np.asarray(h1, np.float32) + np.asarray(b, np.float32))
+        if b is None:
+            return h1
+        v = np.asarray(h1, np.float32).reshape(self.tokens, P.D_MODEL) + np.asarray(b, np.float32)
+        return adaln.bf(v).reshape(-1)
 
     # ---- the chain
 

@@ -43,6 +43,7 @@ from ..operators.fused.operator import FusedOperator
 from ..prefill import attn as PA
 from ..prefill.gemm import Layout
 from . import adaln
+from .moss_attn import norm_pair
 
 DM, HEADS, HD, ROT = 3072, 24, 128, 64
 COLS = 8
@@ -104,18 +105,20 @@ class ChunkAttention:
     def run(self, q3: np.ndarray, q_norm: np.ndarray, angles: np.ndarray, *, timing: int = 0,
             rows: bool = True) -> dict:
         """The chunk's attention: ``q3`` the qkv rows (tokens, 3 * d_model: q | k | v, raw: the prep norms and rotates
-        q and k and scales q), ``q_norm`` the heads' norm weight (hd) and the chunk's ``angles`` (tokens, rot).
-        ``timing``: measured dispatches after a warm-up; ``rows``: decode the A panels back to rows (its values; a
-        chain hands the panels straight to the o GEMM). Returns the o rows (or the last one's), the A panels and the
-        ms: ``ms`` (the ELF call alone) and ``step_ms`` (the hand-off + the call + the read-back)."""
+        q and k and scales q), ``q_norm`` the heads' norm weight (hd, one for both, or the (2, hd) pair [q | k]: the
+        prep's NW object's two halves) and the chunk's ``angles`` (tokens, rot). ``timing``: measured dispatches after
+        a warm-up; ``rows``: decode the A panels back to rows (its values; a chain hands the panels straight to the o
+        GEMM). Returns the o rows (or the last one's), the A panels and the ms: ``ms`` (the ELF call alone) and
+        ``step_ms`` (the hand-off + the call + the read-back)."""
         f = self.fused
         q = np.asarray(q3).reshape(self.tokens, 3 * DM)
         q3 = (np.ascontiguousarray(q) if q.dtype == bfloat16 else
               np.ascontiguousarray(np.asarray(q, np.float32).astype(bfloat16)))
         cs = np.ascontiguousarray(cs_rows(np.asarray(angles, np.float32)))
         nw = np.zeros(self.prep.nw_bytes(HD) // 4, np.float32)
-        nw[:HD] = np.asarray(q_norm, np.float32).reshape(-1)
-        nw[HD:2 * HD] = np.asarray(q_norm, np.float32).reshape(-1)
+        qg, kg = norm_pair(q_norm)
+        nw[:HD] = qg.reshape(-1)
+        nw[HD:2 * HD] = kg.reshape(-1)
         self.ms = []
         a, o = None, None
         for k in range(1 + timing):
@@ -149,7 +152,7 @@ def ref(q3: np.ndarray, q_norm: np.ndarray, angles: np.ndarray, tokens: int = TO
     from . import dit_chain as C
 
     q3 = np.asarray(q3, np.float32).reshape(tokens, 3 * DM)
-    g = adaln.bf(np.asarray(q_norm, np.float32))
-    q = C.head_prep(q3[:, :DM], angles, g)[:, :DM]
-    k = C.head_prep(q3[:, DM:2 * DM], angles, g)[:, :DM]
+    qg, kg = (adaln.bf(g) for g in norm_pair(q_norm))
+    q = C.head_prep(q3[:, :DM], angles, qg)[:, :DM]
+    k = C.head_prep(q3[:, DM:2 * DM], angles, kg)[:, :DM]
     return C.attn(q, k, q3[:, 2 * DM:])[:, :DM]
