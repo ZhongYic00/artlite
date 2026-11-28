@@ -19,6 +19,8 @@ Synthetic weights (no MOSS-Image checkpoint here): `moss_chain.weights`, packed 
 """
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import numpy as np
 import pytest
 import torch
@@ -54,7 +56,7 @@ def _report(name: str, got: np.ndarray, ref: np.ndarray, *, gate: float = 2e-2) 
     return rel
 
 
-def _host_block(chain: MC.Chain, h1: np.ndarray, g) -> dict[str, np.ndarray]:
+def _host_block(chain: MC.Chain, h1: np.ndarray, g: Callable[[int], np.ndarray]) -> dict[str, np.ndarray]:
     """a3-2 / a3-1's host chain on a residual stream ``h1``: `dit_chain`'s arithmetic segment by segment, the attention
     the host's (the operator's own reference: the per-head norm of the 128, the DiT's rotate-half, softmax over bfp16
     operands)."""

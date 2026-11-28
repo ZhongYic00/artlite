@@ -27,7 +27,6 @@ from artlite.vision.dit_chain import (
     linear,
     norm,
     padc,
-    patch_embed,
     padv,
     q8,
     situ,

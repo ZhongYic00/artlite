@@ -30,7 +30,6 @@ import math
 import time
 
 import numpy as np
-from ml_dtypes import bfloat16
 
 from ..decode import attn256 as AT
 from ..decode import gemv
@@ -131,7 +130,7 @@ class BlockAttention:
     def cache(self, k: np.ndarray, v: np.ndarray, k_norm: np.ndarray, angles: np.ndarray) -> None:
         """The chunk's K / V as the cache: ``k`` / ``v`` the (tokens, DM) rows of the chain's qkv (the K raw: the
         cores norm and rotate what they write, as the block does), the chunk's ``angles`` (tokens, ROT)."""
-        ash, dev, pos = self.ash, self.dev, self.cfg.max_position_embeddings
+        dev, pos = self.dev, self.cfg.max_position_embeddings
         kn = np.zeros((HEADS, pos, HD), np.float32)
         vn = np.zeros((HEADS, pos, HD), np.float32)
         kk = np.asarray(k, np.float32).reshape(self.tokens, HEADS, HD)
