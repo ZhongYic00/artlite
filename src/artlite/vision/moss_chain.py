@@ -114,6 +114,26 @@ def fused(tokens: int = TOKENS) -> dict[str, FusedOperator]:
     }
 
 
+WEIGHT_SEGMENTS = ("qkv", "o", "gate_up", "down")  # (the segments whose W a layer's image holds)
+
+
+def sharded(tokens: int, image: MI.MossImage, weights: dict[str, tuple[object, int]],
+            ops: dict[str, object] | None = None) -> dict[str, FusedOperator]:
+    """The four weight-bearing segments with their W argument in another host BO (``weights``: segment -> (BO, byte
+    offset in it)): the layer's image lies there, so a swap re-addresses the BDs (`FusedOperator.repoint`) instead of
+    copying the bytes into the chain's own W buffer. The patch embed, the norms and the attention keep theirs."""
+    ops = operators(tokens) if ops is None else ops
+    out = {}
+    for name, a, c, gate in (("qkv", "H2", "Q3", False), ("o", "Q3b", "H3", True),
+                             ("gate_up", "H4", "GU", False), ("down", "GU", "H5", True)):
+        bo, off = weights[name]
+        run = (ops[name], a, "W", c, "Gate") if gate else (ops[name], a, "W", c)
+        out[name] = FusedOperator(name=f"moss_{name}_shard", runlist=[run], input_args=[a, *(["Gate"] if gate else [])],
+                                  output_args=[c], buffer_sizes={"W": image.at(name)[1]},
+                                  external_buffers={"W": (bo, off)})
+    return out
+
+
 # ---- the synthetic weights and the image ----------------------------------------------------------------------------
 
 def weights(seed: int = 11) -> dict:
@@ -298,6 +318,53 @@ class Blobs:
         return sum(len(blob) for _, blob in self.images)
 
 
+class Sharded:
+    """Every layer's weight bytes in the weight segments' BOs: one BO per segment (the gate up's two, 21 layers each,
+    keep every BO and every layer's offset inside the AIE's 32-bit windows), a layer's image at ``layer * size``.
+
+    ``at`` gives the (BO, byte offset) a segment addresses; the chain's `load_layer` re-points it. The BOs are the
+    weights' only copy: `preload` writes the checkpoint's packed regions into them and drops the host blobs."""
+
+    SHARDS = (("qkv", 1), ("o", 1), ("gate_up", 2), ("down", 1))
+
+    def __init__(self, path: str, image: MI.MossImage, layers: int = P.LAYERS) -> None:
+        import artlite
+
+        self.path, self.layers = path, layers
+        self.sizes = {name: image.at(name)[1] for name in WEIGHT_SEGMENTS}
+        self.per = {name: -(-layers // n) for name, n in self.SHARDS}
+        dev = artlite.Device()
+        self.bos = {name: [dev.alloc_user_buffer(self.per[name] * self.sizes[name]) for _ in range(n)]
+                    for name, n in self.SHARDS}
+        self.gammas: list[dict[str, np.ndarray]] = []
+        for layer in range(layers):
+            _, blob = MI.from_file(path, layer)
+            self.gammas.append(layer_norms(path, layer))
+            for name in WEIGHT_SEGMENTS:
+                bo, off = self.at(name, layer)
+                r_off, r_size = image.at(name)
+                bo.map()[off:off + r_size] = np.frombuffer(blob, np.uint8, r_size, r_off)
+        for name in WEIGHT_SEGMENTS:
+            for bo in self.bos[name]:
+                bo.sync_to_device()
+
+    def at(self, name: str, layer: int) -> tuple[object, int]:
+        """The (BO, byte offset) of a layer's segment: its BO's layer slot."""
+        per = self.per[name]
+        return self.bos[name][layer // per], (layer % per) * self.sizes[name]
+
+    @property
+    def bytes(self) -> int:
+        """The BOs' bytes (5.5 GB for the model's 42 layers)."""
+        return sum(self.per[name] * self.sizes[name] * n for name, n in self.SHARDS)
+
+    def table(self) -> list[tuple[str, int, int, int]]:
+        """(segment, BO bytes, layers per BO, the largest layer offset): the block table a paging runtime's context
+        switch wants."""
+        return [(name, self.per[name] * self.sizes[name], self.per[name], (self.per[name] - 1) * self.sizes[name])
+                for name, n in self.SHARDS for _ in range(n)]
+
+
 class Chain:
     """The block's seven segments on the device: the weights' image loaded, the step's side buffer placed, and the
     host's chain (each dispatch's C copied to the next's A, the two residuals added)."""
@@ -325,7 +392,8 @@ class Chain:
         self.valid = tokens  # (the token stream's real rows: the joint sequence's video then text; the rest padding)
         self.layer = 0  # (the layer in the chain's W buffers)
         self.blobs = None  # (every layer's packed image in host memory, `preload`: a swap is a copy)
-
+        self.sharded_pre = None  # (every layer's image in the segment BOs, `preload_sharded`: a swap re-addresses them)
+        self.sharded = {}  # (the weight segments' external-W instances, `preload_sharded`)
         self.q3b = None  # (the attention's C panels)
         self.injected = False  # (the C given as an input port, not the device's own attention)
         self.o_rows = None  # (the device attention's rows, the last pass)
@@ -342,7 +410,8 @@ class Chain:
 
     def set_layer(self, layer: int, path: str | None = None) -> None:
         """A layer's weights into the chain's buffers (the 42-block walk's swap): its four projections' image (the
-        preloaded bytes when `preload` ran and no ``path`` is given: a copy), its two norms' gammas folded with the
+        preloaded bytes when `preload` ran and no ``path`` is given: a copy; the segment BOs when `preload_sharded`
+        did: a re-addressing), its two norms' gammas folded with the
         step modulation, its q / k gammas. The patch embed is the model's shared video embedder: it stays."""
         self.load_layer(layer, path)
 
@@ -351,18 +420,44 @@ class Chain:
         self.blobs = Blobs(path, layers)
         return self.blobs
 
+    def preload_sharded(self, path: str, layers: int = P.LAYERS) -> "Sharded":
+        """Every layer's image into the segment BOs and the four weight segments re-pointed at them: the walk's swap is
+        then `load_layer`'s re-addressing (the checkpoint is read once)."""
+        self.sharded_pre = Sharded(path, self.img, layers)
+        self.sharded = sharded(self.tokens, self.img, {name: self.sharded_pre.at(name, 0) for name in WEIGHT_SEGMENTS},
+                               self.ops)
+        parallel_compile.compile_all(list(self.sharded.values()))
+        self.fused.update(self.sharded)
+        self.load_layer(0)
+        return self.sharded_pre
+
     def load_layer(self, layer: int, path: str | None = None) -> None:
-        """A layer's weights and gammas in place: the preloaded image (`preload`: a copy) or the checkpoint's image
-        (``path``) into the chain's own W buffers, its two norms' gammas folded with the step modulation, its q / k
-        gammas."""
-        if self.blobs is not None and path is None:
-            img, blob, st = self.blobs.layer(layer)
+        """A layer's weights and gammas in place: the segment BOs re-addressed (`preload_sharded`: the BDs, µs), the
+        preloaded image copied (`preload`) or
+        the checkpoint's image copied into the chain's own W buffers (``path``)."""
+        if self.sharded_pre is not None and path is None:
+            for name in WEIGHT_SEGMENTS:
+                bo, off = self.sharded_pre.at(name, layer)
+                self.sharded[name].repoint("W", bo, off)
+            st = self.sharded_pre.gammas[layer]
         else:
+            if self.sharded:
+                raise ValueError("a sharded chain's W are the segment BOs: load_layer(layer) alone")
+            if self.blobs is not None and path is None:
+                img, blob, st = self.blobs.layer(layer)
+                load(self.fused, img, blob, names=("qkv", "o", "gate_up", "down"))
+                prefix = f"layers.{layer}."
+                w = self.model["w"]
+                w["n1"], w["n2"] = st[prefix + "norm1.weight"], st[prefix + "norm2.weight"]
+                w["qkn"], w["knn"] = st[prefix + "q_norm.weight"], st[prefix + "k_norm.weight"]
+                self.layer = layer
+                self._side()
+                return
             if path is None:
                 raise ValueError("a layer's weights: preload the checkpoint first or give its path")
             img, blob = MI.from_file(path, layer)
+            load(self.fused, img, blob, names=("qkv", "o", "gate_up", "down"))
             st = layer_norms(path, layer)
-        load(self.fused, img, blob, names=("qkv", "o", "gate_up", "down"))
         prefix = f"layers.{layer}."
         w = self.model["w"]
         w["n1"], w["n2"] = st[prefix + "norm1.weight"], st[prefix + "norm2.weight"]
