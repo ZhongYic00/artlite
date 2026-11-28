@@ -47,6 +47,15 @@ SLOTS = 4  # (rows per pass: the sub-step designs' slots)
 EPS = 1e-6  # (the design's kernels' per-head RMSNorm eps)
 GATE = 16.0  # (sigmoid(16) rounds to 1.0 in bf16: the block has no output gate)
 SCALE = 16.0 / math.sqrt(HD)  # (the design's q k log2(e) / 16 against the block's q k / sqrt(hd))
+
+
+def norm_pair(v: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """A q / k per-head gamma argument: one array used for both norms, or the (2, hd) pair [q | k] (the checkpoint's
+    `q_norm` and `k_norm` differ; the synthetic models carry one)."""
+    a = np.asarray(v, np.float32)
+    if a.ndim == 2:
+        return np.asarray(a[0], np.float32), np.asarray(a[1], np.float32)
+    return a, a
 RING = 2  # (a KV head's ring slots (decode.vring): the pass's open records' V rows)
 
 
@@ -181,8 +190,9 @@ class BlockAttention:
         after a warm-up (the dispatch alone, ms). Returns the o rows (tokens, DM) and the passes' ms."""
         ash = self.ash
         q = np.asarray(q3, np.float32).reshape(self.tokens, 3, HEADS, HD)
-        qn = np.asarray(q_norm, np.float32) * SCALE * np.float32(np.log2(np.e) / 16)  # (the design's core scale)
-        kn = np.asarray(q_norm, np.float32)
+        kg, kn = norm_pair(q_norm)
+        qn = kn * SCALE * np.float32(np.log2(np.e) / 16)  # (the design's core scale)
+        kn = np.asarray(kg, np.float32)
         a8 = self.dev.view("ACT")
         cos, sin = np.cos(angles[:, :ROT]), np.sin(angles[:, :ROT])
         npass = -(-self.tokens // SLOTS)

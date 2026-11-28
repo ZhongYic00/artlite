@@ -576,8 +576,7 @@ class AttnOperator(ArtcOperator):
                                  *([k_qink, k_ebias] if ink else []), *([k_efar, p_ifq, p_ifr] if inkf else [])],
                           tile=Tile(c, 2 + r), stack_size=STACK, dynamic_objfifo_lowering=True, while_true=False)
                    for c in range(COLS) for r in range(4)]
-        n_qs, n_kv, n_a, noh = self.n_qs, self.n_kv, self.n_a, self.oh
-        NH = COLS * noh
+        n_qs, n_kv, n_a = self.n_qs, self.n_kv, self.n_a
         uw, hb, g2, o2, ow = s.qunit // 2, self.kv_bytes // 2, s.group // 2, s.a_bytes // 2, s.used // 2
         rows, sg = ow // 576, self.sub // 8  # (a sub-chunk's token groups)
         if s.kp == 2:  # (a group's [K obj | padding | K obj])

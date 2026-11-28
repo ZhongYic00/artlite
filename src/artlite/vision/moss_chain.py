@@ -18,6 +18,15 @@ The weights are synthetic (no MOSS-Image checkpoint on this machine): random bf1
 shapes packed by `moss_image.MossImage.pack` — the model's byte layout, so the offsets, tiles and GEMM walks are the
 model's. The gate up's image interleaves the model's gate and up rows in 8-row blocks ([8 gate | 8 up] a SiLU group's
 tile pair): `gate_up_weights` builds that, `deinterleave` maps the GEMM's 2 F output rows back to the model's halves.
+
+The real weights are the same image (`moss_image.from_file`): `real_weights` reads a layer's five projections, its
+two norms' gammas, its *distinct* q / k per-head gammas (the checkpoint's `q_norm` and `k_norm` differ, and the
+prefill prep's NW object carries both as its [q | k] halves), the video embedder's one bias and the step's modulation
+(the checkpoint's time MLP -> `shared_block_modulation`). The bias is the host's: the block's GEMMs have none (the
+official model's four `proj` Linears are bias-free), while `video_embedder` is a Linear *with* one — its add is one
+bf16 rounding of the patch embed's C, where the official block's residual stream starts. `Chain.from_checkpoint`
+builds the block on them; `set_layer` swaps a layer's weights in place for the 42-block walk, the patch embed (the
+model's shared `video_embedder`) staying.
 """
 
 import time
@@ -155,13 +164,68 @@ def pack(w: dict[str, np.ndarray]) -> tuple[MI.MossImage, bytes]:
     return img, img.pack({name: w[name] for name in ("patch_embed", "qkv", "o", "gate_up", "down")})
 
 
-def load(fused: dict[str, FusedOperator], img: MI.MossImage, blob: bytes) -> None:
+def load(fused: dict[str, FusedOperator], img: MI.MossImage, blob: bytes,
+         names: tuple[str, ...] = ("patch_embed", "qkv", "o", "gate_up", "down")) -> None:
     """Each projection's region into its segment's W argument (bf16 elements: the image's bytes at 9/16)."""
-    for name in ("patch_embed", "qkv", "o", "gate_up", "down"):
+    for name in names:
         off, size = img.at(name)
         dst = fused[name].get_buffer("W")
         assert dst.size * 2 == size, (name, dst.size, size)
         dst[:] = np.frombuffer(blob, np.uint8, size, off).view(mlbf)
+
+
+# ---- the real weights (the MOSS-Image checkpoint's transformer) ------------------------------------------------------
+
+TIME_HALF = 128  # (the sinusoid's half width: the config's freq_dim 256)
+CHECKPOINT_RUNTIME = ("video_embedder.bias", "time_embedding.0.weight", "time_embedding.0.bias",
+                      "time_embedding.2.weight", "time_embedding.2.bias", "shared_block_modulation.weight",
+                      "shared_block_modulation.bias")
+
+
+def _linear(x: np.ndarray, w: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """A bf16 ``nn.Linear`` as torch's CPU kernel computes it: bf16 operands, fp32 accumulate, bf16 out."""
+    return adaln.bf(np.asarray(x, np.float32) @ np.asarray(w, np.float32).T + np.asarray(b, np.float32))
+
+
+def sinusoid(timestep: float, half: int = TIME_HALF) -> np.ndarray:
+    """The DiT's fp32 sinusoid (the official forward: 10000^(-i / half) in float64, then cos | sin), one step's."""
+    freq = 10000.0 ** (-np.arange(half, dtype=np.float64) / half)
+    phase = np.float64(timestep) * freq
+    return np.concatenate([np.cos(phase), np.sin(phase)]).astype(np.float32)
+
+
+def step_modulation(path: str, timestep: float = 0.5) -> np.ndarray:
+    """The step's ``mod[6][D_MODEL]`` from the checkpoint: the fp32 sinusoid -> the time MLP (bf16, SiLU between) ->
+    ``shared_block_modulation`` -> the six slots, bf16 (the official forward's ``mod``)."""
+    t = MI.checkpoint_tensors(path, CHECKPOINT_RUNTIME)
+    emb = adaln.bf(sinusoid(timestep))
+    h = _linear(emb, t["time_embedding.0.weight"], t["time_embedding.0.bias"])
+    h = adaln.bf(h * (1.0 / (1.0 + np.exp(-h))))  # (SiLU, bf16 out)
+    time = _linear(h, t["time_embedding.2.weight"], t["time_embedding.2.bias"])
+    mod = _linear(time, t["shared_block_modulation.weight"], t["shared_block_modulation.bias"])
+    return mod.reshape(P.MOD_SLOTS, P.D_MODEL)
+
+
+def real_weights(path: str, layer: int = 0, timestep: float = 0.5) -> dict:
+    """A layer's real weights as `weights`' dict: the five projections (`moss_image.block_weights`), the block's two
+    norm gammas, its distinct q / k per-head gammas, the video embedder's bias, and the step's modulation."""
+    if not 0 <= layer < P.LAYERS:
+        raise ValueError(f"layer {layer} out of [0, {P.LAYERS})")
+    prefix = f"layers.{layer}."
+    names = (prefix + "norm1.weight", prefix + "norm2.weight", prefix + "q_norm.weight", prefix + "k_norm.weight",
+             "video_embedder.bias")
+    st = MI.checkpoint_tensors(path, names)
+    w = MI.block_weights(path, layer)
+    w["n1"], w["n2"] = st[prefix + "norm1.weight"], st[prefix + "norm2.weight"]
+    w["qkn"], w["knn"] = st[prefix + "q_norm.weight"], st[prefix + "k_norm.weight"]
+    return {"w": w, "mod": step_modulation(path, timestep), "bias": st["video_embedder.bias"]}
+
+
+def layer_norms(path: str, layer: int) -> dict[str, np.ndarray]:
+    """A layer's four gammas (the two block norms' and the q / k per-head ones): `set_layer`'s runtime swap."""
+    prefix = f"layers.{layer}."
+    names = tuple(prefix + n for n in ("norm1.weight", "norm2.weight", "q_norm.weight", "k_norm.weight"))
+    return MI.checkpoint_tensors(path, names)
 
 
 def side_buffer(mod: np.ndarray, gamma1: np.ndarray, gamma2: np.ndarray) -> np.ndarray:
@@ -205,13 +269,17 @@ class Chain:
 
     SEGMENTS = ("patch_embed", "norm1", "qkv", "attention", "o", "norm2", "gate_up", "down")
 
-    def __init__(self, tokens: int = TOKENS, seed: int = 11, attention: str = "decode") -> None:
+    def __init__(self, tokens: int = TOKENS, seed: int = 11, attention: str = "decode", *, model: dict | None = None,
+                 image: tuple[MI.MossImage, bytes] | None = None) -> None:
+        """``model``: the weights dict (the default is `weights(seed)`'s synthetic); ``image``: the (image, bytes)
+        pair (the default is the synthetic model's pack; `from_checkpoint` passes the real one)."""
         self.tokens = tokens
-        self.model = weights(seed)
-        self.img, self.blob = pack(self.model["w"])
+        self.model = weights(seed) if model is None else model
+        self.img, self.blob = pack(self.model["w"]) if image is None else image
         self.ops = operators(tokens)
         self.fused = fused(tokens)
         parallel_compile.compile_all(list(self.fused.values()))
+        self.img.verify()
         load(self.fused, self.img, self.blob)
         self.side = side_buffer(self.model["mod"], self.model["w"]["n1"], self.model["w"]["n2"])
         for name, row in (("norm1", 0), ("norm2", 3)):
@@ -219,7 +287,7 @@ class Chain:
             self.fused[name].get_buffer("T")[:] = self.side[row, :P.D_MODEL]
         self.fused["o"].get_buffer("Gate")[:] = gate_arg(self.ops["o"], self.side[2, :P.D_MODEL])
         self.fused["down"].get_buffer("Gate")[:] = gate_arg(self.ops["down"], self.side[5, :P.D_MODEL])
-        self.x = x_panels(self.model["x128"])
+        self.x = x_panels(self.model["x128"]) if "x128" in self.model else None
         assert attention in ("decode", "chunk"), attention
         self.attn_form = attention  # (the block's attention: the decode form (4-row passes) or the chunk form)
         self.attn = MA.BlockAttention(tokens) if attention == "decode" else Ca.ChunkAttention(tokens)
@@ -230,6 +298,34 @@ class Chain:
         self.attn_ms: list[tuple[float, float, int]] = []  # (the attention's step: its 128 passes)
         self.ms: dict[str, list[tuple[float, float]]] = {}
         self._record = True
+
+    @classmethod
+    def from_checkpoint(cls, path: str, layer: int = 0, attention: str = "chunk", *,
+                        timestep: float = 0.5) -> "Chain":
+        """The chain on the checkpoint's real weights (default layer 0 and the chunk attention): `real_weights`'
+        model (`timestep`'s modulation) and `moss_image.from_file`'s image."""
+        return cls(attention=attention, model=real_weights(path, layer, timestep), image=MI.from_file(path, layer))
+
+    def set_layer(self, layer: int, path: str) -> None:
+        """A layer's weights into the chain's buffers (the 42-block walk's swap): its four projections' image, its two
+        norms' gammas folded with the (shared) step modulation, its q / k gammas. The patch embed is the model's
+        shared video embedder: it stays."""
+        img, blob = MI.from_file(path, layer)
+        load(self.fused, img, blob, names=("qkv", "o", "gate_up", "down"))
+        st = layer_norms(path, layer)
+        prefix = f"layers.{layer}."
+        self.model["w"]["n1"], self.model["w"]["n2"] = st[prefix + "norm1.weight"], st[prefix + "norm2.weight"]
+        self.model["w"]["qkn"], self.model["w"]["knn"] = st[prefix + "q_norm.weight"], st[prefix + "k_norm.weight"]
+        self.side = side_buffer(self.model["mod"], self.model["w"]["n1"], self.model["w"]["n2"])
+        for name, row in (("norm1", 0), ("norm2", 3)):
+            self.fused[name].get_buffer("G")[:] = self.side[row + 1, :P.D_MODEL]
+            self.fused[name].get_buffer("T")[:] = self.side[row, :P.D_MODEL]
+
+    def gammas(self) -> tuple[np.ndarray, np.ndarray]:
+        """The attention's q and k per-head gammas (the checkpoint's distinct ones; the synthetic model's one)."""
+        w = self.model["w"]
+        q = np.asarray(w["qkn"], np.float32)
+        return q, np.asarray(w.get("knn", q), np.float32)
 
     # ---- one segment's hand-off and dispatch
 
@@ -251,13 +347,19 @@ class Chain:
     def value(self, name: str, buf: str) -> np.ndarray:
         return self.fused[name].get_buffer(buf).copy()
 
+    def biased(self, h1: np.ndarray) -> np.ndarray:
+        """The patch embed's C with the video embedder's bias (``model["bias"]``; the block's GEMMs have none): the
+        official Linear's, one bf16 rounding. The synthetic model has no bias (zeros would be the identity)."""
+        b = self.model.get("bias")
+        return h1 if b is None else adaln.bf(np.asarray(h1, np.float32) + np.asarray(b, np.float32))
+
     # ---- the chain
 
     def _prefix(self, x: np.ndarray) -> np.ndarray:
         """The chain's first three segments (the attention's own operands: its qkv rows)."""
         self.fused["patch_embed"].get_buffer("X")[:] = np.asarray(x, mlbf).reshape(-1)
         self.segment("patch_embed")
-        self.segment("norm1", {"H1": self.value("patch_embed", "H1")})
+        self.segment("norm1", {"H1": self.biased(self.value("patch_embed", "H1"))})
         self.segment("qkv", {"H2": self.value("norm1", "H2")})
         return np.asarray(self.value("qkv", "Q3"), np.float32).reshape(self.tokens, 3 * P.D_MODEL)
 
@@ -269,7 +371,7 @@ class Chain:
         if stream is None:
             f["patch_embed"].get_buffer("X")[:] = np.asarray(x, mlbf).reshape(-1)
             self.segment("patch_embed")
-            out = {"H1": self.value("patch_embed", "H1")}
+            out = {"H1": self.biased(self.value("patch_embed", "H1"))}
         else:
             f["patch_embed"].get_buffer("X")[:] = 0
             out = {"H1": np.asarray(stream, np.float32).reshape(self.tokens, P.D_MODEL)}
@@ -295,11 +397,13 @@ class Chain:
         return out
 
     def run(self, x: np.ndarray | None = None, attn: np.ndarray | None = None, *, stream: np.ndarray | None = None,
-            timing: int = 0) -> dict:
+            timing: int = 0, record: bool = False) -> dict:
         """The chain's pass(es): ``x`` the patch embed's A panels (default the model's latents), ``stream`` the block's
         residual input (a3-2: the second block on the first's output, no patch embed), ``attn`` the attention's C rows
-        (the input port: given, not the device's own attention). ``timing``: that many measured passes after a warm-up.
-        Returns the buffers' values and, with ``timing``, each segment's ms (medians, from the measured passes)."""
+        (the input port: given, not the device's own attention). ``timing``: that many measured passes after a warm-up;
+        ``record``: time the one pass (no warm-up: the 42-block walk, whose weight swap dominates each pass anyway).
+        Returns the buffers' values and, with ``timing`` or ``record``, each segment's ms (medians of the recorded
+        passes)."""
         x = self.x if x is None else x
         self.injected = attn is not None
         if self.injected:
@@ -308,9 +412,9 @@ class Chain:
         self.ms = {}
         self.attn_ms = []
         for k in range(1 + timing):
-            self._record = bool(timing) and k > 0  # (the first pass warms the host's buffers)
+            self._record = bool(timing) and k > 0 or record  # (the first pass warms the host's buffers)
             out = self._pass(x, stream)
-        if timing:
+        if timing or record:
             out["ms"] = {name: {"step": float(np.median([r[0] for r in runs]) * 1e3),
                                 "dispatch": float(np.median([r[1] for r in runs]) * 1e3)}
                          for name, runs in self.ms.items()}
@@ -324,14 +428,15 @@ class Chain:
         """The block's attention on the NPU at the chain's qkv rows: the chunk's K / V into the cache, then the 128
         passes of four rows (the chain's per-head norm weight and the chunk's angles); the o's A panels."""
         t0 = time.perf_counter()
+        qg, kg = self.gammas()
         if self.attn_form == "decode":
             k, v = q3[:, P.D_MODEL:2 * P.D_MODEL], q3[:, 2 * P.D_MODEL:]
-            self.attn.cache(k, v, self.model["w"]["qkn"], self.angles)  # (the chunk's K / V into the cache, the host's)
-            r = self.attn.run(q3, self.model["w"]["qkn"], self.angles)
+            self.attn.cache(k, v, kg, self.angles)  # (the chunk's K / V into the cache, the host's)
+            r = self.attn.run(q3, (qg, kg), self.angles)
             self.o_rows = r["o"]
             a = attention_input(r["o"])  # (the o's A: bf16 rows to bfp16 panels)
         else:  # (the prefill form writes the o's A itself: the panels, no round trip)
-            r = self.attn.run(q3, self.model["w"]["qkn"], self.angles, rows=not self._record)
+            r = self.attn.run(q3, (qg, kg), self.angles, rows=not self._record)
             if r["o"] is not None:
                 self.o_rows = r["o"]
             a = r["a"]
@@ -344,9 +449,9 @@ class Chain:
         the 128, the DiT's rotate-half, softmax over bfp16 operands)."""
         from . import dit_chain as C
         q, k, v = (q3[:, i * P.D_MODEL:(i + 1) * P.D_MODEL] for i in range(3))
-        g = adaln.bf(self.model["w"]["qkn"])
+        qg, kg = (adaln.bf(g) for g in self.gammas())
         angles = adaln.rope_angles(2, 240, 32)  # (h * w + text: 512 tokens)
         assert len(angles) == len(q3), len(angles)
-        qp = C.head_prep(q, angles, g)[:, :P.D_MODEL]
-        kp = C.head_prep(k, angles, g)[:, :P.D_MODEL]
+        qp = C.head_prep(q, angles, qg)[:, :P.D_MODEL]
+        kp = C.head_prep(k, angles, kg)[:, :P.D_MODEL]
         return C.attn(qp, kp, v)[:, :P.D_MODEL]
