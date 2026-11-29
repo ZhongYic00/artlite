@@ -9,7 +9,8 @@ context for the DiT's segments and one for the VAE (``VisionDevice``), the VAE's
     MOSS_IMAGE_VAE    a python with torch and diffusers (tests/vision/moss_vae.py), for the CPU reference
     MOSS_IMAGE_REF    a CPU decode (.npy) of the same latents instead of running it (the first image's first8.npy)
     MOSS_IMAGE_STEPS  the sampling steps (default 8)
-    MOSS_IMAGE_BLOCK  the DiT's path: "chain" (the default) or "m2" (``moss_block``'s one dispatch a layer)
+    MOSS_IMAGE_BLOCK  the DiT's path: "chain" (the default), "m2" (``moss_block``'s one dispatch a layer) or "cfg"
+                     (both CFG branches in one chunk: one dispatch a layer for the two, ``forward_cfg``)
     MOSS_IMAGE_BASELINE  a latents .npy of the same prompt / seed / steps (the chain's run): the gate is this run's
                      latents bit-identical to it (or cos >= 0.9999), and its PNG >= 40 dB PSNR against this one's
                      (MOSS_IMAGE_BASELINE_PNG, else the .npy's sibling .png)
@@ -76,11 +77,13 @@ def test_the_full_npu_image() -> None:
     t0 = time.perf_counter()
     latents, timings = pipe.sample(pos, neg, seed=42)
     t_sample = time.perf_counter() - t0
-    forwards = [timings[f"step{i}.{b}_ms"] for i in range(steps) for b in ("cond", "uncond")]
+    per_step = ("cfg",) if block == "cfg" else ("cond", "uncond")  # (cfg: one forward of both branches)
+    forwards = [timings[f"step{i}.{b}_ms"] for i in range(steps) for b in per_step]
     os.makedirs(out, exist_ok=True)
     np.save(os.path.join(out, "latents_full_npu.npy"), latents)
-    print(f"  sampling: {t_sample:.2f} s ({steps} steps x 2 branches); a forward {np.median(forwards):.1f} ms")
-    if block == "m2":
+    print(f"  sampling: {t_sample:.2f} s ({steps} steps x {len(per_step)} forward(s)); a forward "
+          f"{np.median(forwards):.1f} ms")
+    if block in ("m2", "cfg"):
         print(f"  m2: a forward's layers {pipe._last_layers:.1f} ms of its {pipe._last_ms:.1f}")
     t_vae_load = pipe.load_vae()
     image = pipe.decode(latents, out_png=os.path.join(out, "full_npu.png"))

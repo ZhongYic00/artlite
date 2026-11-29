@@ -37,6 +37,15 @@ The weights are one BO (the layer's image, `moss_image`), each GEMM's W argument
 bytes `moss_chain.load` copied into the per-ELF buffers). The gates and the norms' gamma / shift are the step's side
 buffer's rows; the attention's NW / CS / SEG are the chunk's, as ``moss_attn_chunk.ChunkAttention.run`` writes them.
 
+``branches`` > 1: the two CFG branches in one chunk (the pipeline's ``block="cfg"``). They share every weight and differ
+only in their text rows, so the five GEMMs and the two norms run once over ``branches * chunk`` rows (the weights read
+once for both branches) and the adds over the whole chunk; the *attention* is per branch an item set of ``chunk`` rows
+(``operators(branches=)``: the same designs a one-branch block has, each branch reading its own cache and its own QS /
+A / SEG byte ranges of the block's buffers). No row sees the other branch's keys: its cache is its own (``set_chunk``).
+The numbers are the one-branch block's, per branch, bit for bit - the panels' 8-token groups and the attention's
+64-row passes fall inside the branches (``chunk`` is a 64-row multiple), and the GEMM's arithmetic per row does not
+depend on the chunk it runs in.
+
 The pipeline's walk (`moss_pipeline.ImagePipeline(block="m2")`) keeps the weights out of this module's own BO: every
 layer's image lies in the four segments' BOs (`moss_chain.Sharded`) and a layer's program addresses its byte offsets, so
 the swap is the next program's items (no host copy); the norms' gammas / shifts and the two gates are rows of a
@@ -146,12 +155,17 @@ class AddRowsOperator(ArtcOperator):
         return Program(NPU2(), rt, workers=workers).resolve_program()
 
 
-def operators(tokens: int = TOKENS, *, parts: tuple[int, ...] | None = None) -> tuple[dict[str, list], CA.ChunkAttention]:
+def operators(tokens: int = TOKENS, *, parts: tuple[int, ...] | None = None,
+              branches: int = 1) -> tuple[dict[str, list], CA.ChunkAttention]:
     """The block's operator objects, one entry each: the five GEMMs and the two norms (`moss_chain.operators`), the
     chunk attention's preps and its heads' attentions (`moss_attn_chunk`: one prep and three attentions up to 2048
-    rows, else ``parts``' preps and attentions), and the add (one object: three items, one design)."""
+    rows, else ``parts``' preps and attentions), and the add (one object: three items, one design). ``branches`` > 1:
+    ``tokens`` the whole chunk of that many branches (the GEMMs' and the norms' rows), each branch ``tokens //
+    branches`` rows, the attention's items one set a branch of the same designs (``ChunkAttention(branches=)``)."""
+    assert tokens % branches == 0 and branches >= 1, (tokens, branches)
     ops = MC.operators(tokens)
-    attn = CA.ChunkAttention(tokens, parts=parts or CA.parts(tokens, tokens - 64))
+    attn = CA.ChunkAttention(tokens, parts=parts or CA.parts(tokens // branches, tokens // branches - 64),
+                             branches=branches)
     return {
         "patch_embed": [ops["patch_embed"]],
         "add": [AddRowsOperator(size=tokens * D_MODEL)],
@@ -174,16 +188,22 @@ class Block:
 
     def __init__(self, tokens: int = TOKENS, *, model: dict | None = None,
                  image: tuple[MI.MossImage, bytes] | None = None, seed: int = 11, build: bool = True,
-                 parts: tuple[int, ...] | None = None) -> None:
+                 parts: tuple[int, ...] | None = None, branches: int = 1) -> None:
         """``model``: the weights dict of `moss_chain` (default: the synthetic seed-11 model); ``image``: the (image,
         bytes) pair (default: the synthetic model's pack); ``parts``: the attention's parts (``moss_attn_chunk``;
-        default: one up to 4096 rows, else the video rows' halves with the text's appended to the last)."""
+        default: one up to 2048 rows, else the video rows' halves with the text's appended to the last).
+        ``branches``: the CFG branches of one chunk (the class docstring; ``tokens`` the whole chunk, each branch
+        ``tokens // branches`` rows and the attention's item size)."""
+        assert tokens % branches == 0 and branches >= 1, (tokens, branches)
         self.tokens = tokens
+        self.branches = branches
+        self.chunk = tokens // branches  # (one branch's rows: the attention's item size)
         self.array = tokens * D_MODEL  # (bf16 elements of a token buffer: H1 / H1b / H3 / H5 ...)
         self.model = MC.weights(seed) if model is None else model
         self.img, self.blob = MC.pack(self.model["w"]) if image is None else image
-        self.group, self.attn = operators(tokens, parts=parts)
+        self.group, self.attn = operators(tokens, parts=parts, branches=branches)
         self.ops = [op for group in self.group.values() for op in group]
+        self.cs_step = self.attn.n_cs * 2  # (a branch's cos / sin rows, bytes: ``set_chunk``'s write range per branch)
         self.lib = Library(self.NAME, self.ops)
         self.b: dict[str, object] = {}
         self.items_: list | None = None
@@ -212,17 +232,18 @@ class Block:
         b = self.b[name] = artlite.empty((max(nbytes // 2, 1),), dtype=bfloat16, device=self.lib.device)
         return b
 
-    def _write(self, name: str, data: np.ndarray, *, raw: bool = False) -> None:
+    def _write(self, name: str, data: np.ndarray, *, raw: bool = False, at: int = 0) -> None:
         """Write a buffer into its host BO and push it to the device. ``raw``: the argument is the buffer's own bytes
         (the attention's NW / CS fp32 words, SEG's int16 words); else the values are rounded to bf16 first (the norms'
-        gamma / shift, the bias, the gates: the chain writes them the same way)."""
+        gamma / shift, the bias, the gates: the chain writes them the same way). ``at``: the buffer's byte offset the
+        write starts at (a branch's part of the merged chunk's CS / SEG)."""
         if data is None:
             raise ValueError(f"{self.name}: {name}: no data")
         a = np.ascontiguousarray(data)
         if not raw and a.dtype not in (np.uint8, bfloat16):
             a = a.astype(bfloat16)
         a = a.view(np.uint8)
-        self.b[name]._raw.map()[:a.size] = a.reshape(-1)
+        self.b[name]._raw.map()[at:at + a.size] = a.reshape(-1)
         self.b[name]._raw.sync_to_device()
 
     def _read(self, name: str) -> np.ndarray:
@@ -242,9 +263,9 @@ class Block:
         self._buf("H2", self.group["norm1"][0].get_arg_spec()[3].nbytes)
         self._buf("Q3", qkv.get_arg_spec()[2].nbytes)
         sizes = self.attn.sizes()
-        for name in ("QS", "KV", "NW", "CS", "SEG"):  # (the attention's: the parts' totals)
+        for name in ("QS", "KV", "NW", "CS", "SEG"):  # (the attention's: a branch's each per branch, the parts' totals)
             self._buf(name, sizes[name])
-        self.seg = self.attn.seg(self.tokens)
+        self.seg = self.attn.seg(self.chunk)  # (every branch at the full chunk's rows until ``set_chunk``)
         self._buf("A", sizes["A"])
         self._buf("GATE_O", o.get_arg_spec()[3].nbytes)
         self._buf("GATE_D", dn.get_arg_spec()[3].nbytes)
@@ -265,7 +286,9 @@ class Block:
                     np.tile(np.asarray(bias, np.float32), (self.tokens, 1)))
         self._head_norms()
         self.angles = adaln.rope_angles(2, 240, 32)  # (the joint sequence's phases: 512 tokens)
-        self._write("CS", CA.cs_rows(np.asarray(self.angles, np.float32)), raw=True)
+        cs = CA.cs_rows(np.asarray(self.angles, np.float32))
+        for b in range(self.branches):  # (each branch's rows at its own cache's positions: the same phases)
+            self._write("CS", cs, raw=True, at=b * self.cs_step)
         self._write("SEG", self.seg, raw=True)
         self.x = MC.x_panels(self.model["x128"]) if "x128" in self.model else self.latents(self.tokens)
         self.items_ = None
@@ -315,7 +338,7 @@ class Block:
         x = (self.x if self.x is not None else self.latents(self.tokens)) if x is None else x
         if self.items_ is None:
             self.items_ = self.lib.items(self.runlist(), self.b)
-        self.lib.set_params(self.attn.params(self.tokens))
+        self.lib.set_params(self.attn.params(self.chunk))
         self._write("X", x)
         raw = [b._raw for b in self.b.values()]
         splits = [4 + i for i in self.attn.splits]  # (its items start after the patch embed, the bias, norm1 and qkv)
@@ -460,6 +483,19 @@ class Block:
         self._write("SEG", self.attn.seg(int(valid)), raw=True)
         self.lib.set_params(self.attn.params(int(valid)))
 
+    def set_chunk(self, valids: tuple[int, ...], angles: np.ndarray) -> None:
+        """The merged chunk's branches (``branches`` > 1): per branch its real rows (``valids``: its SEG's key window
+        ``0 .. valid - 1``, its own cache's groups) and its cos / sin rows of ``angles`` (``branches * chunk``: each
+        branch's own rope phases, its rows' positions from 0). The CS rows are the branches' in order (one write the
+        whole buffer), the SEG rows likewise, and the attention's parameters once (``set_params``: the longest
+        branch's cache groups, no shared state)."""
+        assert len(valids) == self.branches, (valids, self.branches)
+        cs = CA.cs_rows(np.asarray(angles, np.float32))
+        assert cs.shape[0] == self.branches * self.chunk, cs.shape
+        self._write("CS", cs, raw=True)
+        self._write("SEG", self.attn.seg(tuple(int(v) for v in valids)), raw=True)
+        self.lib.set_params(self.attn.params(tuple(int(v) for v in valids)))
+
     def embed(self, x: np.ndarray | None = None) -> np.ndarray:
         """The joint stream's video rows: the patch embed and the video embedder's bias as one dispatch of two items,
         the (tokens, D_MODEL) bf16 rows (the chain's ``embed``)."""
@@ -481,11 +517,8 @@ class Block:
         a = np.ascontiguousarray(np.asarray(rows))
         if a.dtype != bfloat16:
             a = a.astype(bfloat16)
-        a = a.reshape(-1).view(np.uint8)
-        off = start * D_MODEL * 2
-        b = self.b[name]
-        b._raw.map()[off:off + a.size] = a.reshape(-1)
-        b._raw.sync_to_device()
+        assert a.size % D_MODEL == 0, (a.shape, D_MODEL)
+        self._write(name, a.reshape(-1), raw=True, at=start * D_MODEL * 2)
 
     def run_layer(self, layer: int, *, timing: bool = False) -> None:
         """One layer's dispatch (its weights' addresses, nothing written by the host before it): the dispatch's ms."""

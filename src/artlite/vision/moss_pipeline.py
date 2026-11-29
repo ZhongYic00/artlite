@@ -15,12 +15,23 @@ per layer; ``block="m2"`` is `moss_block.Block`'s one dispatch a layer, the stre
 the device and every layer's weights a byte offset of the preloaded BOs. The numbers of both are the same arithmetic in
 the same order (the m2a and walk gates compare them byte for byte).
 
+``block="cfg"`` merges the two branches of the classifier-free guidance: they share every weight (only their text rows
+differ, and the latents), so one chunk of ``2 * branch`` rows (the positive branch's first) runs the same 42 dispatches
+once, and a layer's weights are read once for both branches. The attention's rows must not see the other branch: the
+chunk's SEG rows each carry their branch's key window (``moss_block.set_chunk``), and the negative branch's skipped blocks
+are the host's read-back of its rows around those dispatches (``forward_cfg``). The numbers are the m2 path's, per branch,
+bit for bit: the panels' 8-token groups and the attention's 64-row passes fall inside the branches (``branch`` is a
+64-row multiple).
+
 The sequence is the model's: one chunk of ``H/16 * W/16`` video rows plus the text's — the attention's cache is the
 whole chunk; its designs hold 64-query passes, 64 of them (4096 rows), and its prep's G fill takes a shim tile's 16
-BDs at 2048 rows: a 1024 x 1024 frame's 4096 video rows and the text's 64 run as two attention parts, 2048 and 2112
-(``moss_attn_chunk.parts``), and the prep in three chunks, 2048, 2048 and the text's 64 (``prep_chunks``), each a
-dispatch of the block's program. This pipeline draws 512 x 512 (`T` 1088 with 64 text rows) and 1024 x 1024 (`T` 4160),
-whose latents the NPU decoder does not decode yet (its levels end at 512: ``vae="cpu"`` there).
+BDs at 2048 rows: a 1024 x 1024 frame's 4096 video rows and the text's 64 run as attention parts of at most 2048 rows
+(``moss_attn_chunk.parts``: three preps, 2048, 2048 and the text's 64), each part a dispatch of the block's program.
+This pipeline draws 512 x 512 (`T` 1088 with 64 text rows) and 1024 x 1024 (`T` 4160), whose latents the NPU decoder
+does not decode yet (its levels end at 512: ``vae="cpu"`` there).
+
+``block="cfg"`` and the parts compose (``block="cfg"`` at 1024 x 1024: a branch's 4160 rows as its parts, two
+branches), but the pipeline's cfg path is its 512 x 512 form (the m2 path's numbers, one forward a step).
 """
 
 from __future__ import annotations
@@ -113,18 +124,24 @@ class ImagePipeline:
                  block: str = "chain", npu: object | None = None) -> None:
         """``text_pad``: the text rows the joint sequence carries (a 64-row multiple, the attention's cache group); a
         longer prompt needs a rebuild. ``preload``: every layer's bytes (``block="chain"``: in host memory, 5.5 GB;
-        ``block="m2"``: in the weight segments' BOs, 5.35 GB). ``block``: the DiT's path: "chain" (the seven segments'
-        host-dispatched chain, the default) or "m2" (``moss_block``'s one dispatch a layer). ``vae``: "cpu"
-        (the latents are decoded out of process, the reference) or "npu" (``load_vae`` / ``decode``). ``npu``: a device
-        the decoder runs on instead of the pipeline's own (tests restore one)."""
+        ``block="m2"``: in the weight segments' BOs, 5.35 GB; ``block="cfg"``: the same). ``block``: the DiT's path:
+        "chain" (the seven segments' host-dispatched chain, the default), "m2" (``moss_block``'s one dispatch a layer)
+        or "cfg" (the two CFG branches in **one** chunk of ``2 * branch`` rows, one forward: ``forward_cfg``).
+        ``vae``: "cpu" (the latents are decoded out of process, the reference) or "npu" (``load_vae`` / ``decode``).
+        ``npu``: a device the decoder runs on instead of the pipeline's own (tests restore one)."""
         self.path = path
         self.height, self.width = height, width
         self.video = ST.image_tokens(height, width)
         assert text_pad % 64 == 0 and text_pad > 0, text_pad
         self.text_pad = text_pad
-        self.tokens = self.video + text_pad  # (the joint sequence's rows)
-        self.parts = CA.parts(self.tokens, self.video)  # (the attention's: 4096 rows a design, the prep's 2048 a chunk)
-        assert sum(self.parts) == self.tokens and all(p <= CA.PREP_TOKENS for p in self.parts), self.parts
+        self.branch = self.video + text_pad  # (one CFG branch's joint rows)
+        assert block in ("chain", "m2", "cfg"), block
+        self.block = block
+        self.merged = block == "cfg"  # (the two CFG branches in one forward: one chunk of ``2 * branch`` rows)
+        self.tokens = 2 * self.branch if self.merged else self.branch  # (the joint sequence's rows)
+        # (a branch's chunk: a part at most 2048 rows -- the attention's 64-query passes and the prep's shim BDs)
+        self.parts = CA.parts(self.branch, self.video)
+        assert sum(self.parts) == self.branch and all(p <= CA.PREP_TOKENS for p in self.parts), self.parts
         self.steps, self.guidance, self.skip_layers = steps, guidance, tuple(skip_layers)
         assert vae in ("cpu", "npu"), vae
         self.vae = vae
@@ -134,12 +151,11 @@ class ImagePipeline:
         self.model = MC.real_weights(path, 0, timestep)
         self.text = ST.TextProjection(path)
         self.head = ST.Head(path)
-        assert block in ("chain", "m2"), block
-        self.block = block
-        self.m2 = None  # (``moss_block.Block`` when block="m2")
+        self.m2 = None  # (``moss_block.Block`` when block="m2" or block="cfg")
         self.chain = None  # (``moss_chain.Chain`` when block="chain")
-        if block == "m2":
-            self.m2 = MB.Block(self.tokens, model=self.model, image=MI.from_file(path, 0), parts=self.parts)
+        if block in ("m2", "cfg"):
+            self.m2 = MB.Block(self.tokens, model=self.model, image=MI.from_file(path, 0), parts=self.parts,
+                               branches=2 if self.merged else 1)
             if preload:
                 self.m2.preload_sharded(path)
         else:
@@ -159,7 +175,9 @@ class ImagePipeline:
                 head_mod: np.ndarray, *, skip_layers: tuple[int, ...] = (), record: bool = True) -> np.ndarray:
         """One forward of the whole DiT on the current latents (1, 128, H, W) and the branch's text rows (``valid``
         real rows of the joint stream): the velocity, bf16 values as (H*W, 128) fp32. ``mod`` (6, D_MODEL) and
-        ``head_mod`` (2, D_MODEL) the step's modulation."""
+        ``head_mod`` (2, D_MODEL) the step's modulation. ``block="cfg"``: one branch is not a forward of its own
+        (``forward_cfg``: the two branches in one chunk)."""
+        assert not self.merged, "block='cfg': the branches are one forward (``forward_cfg``)"
         if self.m2 is not None:
             return self._forward_m2(latents, text_rows, valid, mod, head_mod, skip_layers=skip_layers, record=record)
         chain = self.chain
@@ -205,6 +223,49 @@ class ImagePipeline:
         self._last_layers = float(sum(blk.ms) * 1e3)
         return velocity
 
+    def forward_cfg(self, latents: np.ndarray, pos_rows: np.ndarray, pos_len: int, neg_rows: np.ndarray, neg_len: int,
+                    mod: np.ndarray, head_mod: np.ndarray, *, record: bool = True) -> tuple[np.ndarray, np.ndarray]:
+        """The two CFG branches as **one** forward of the whole DiT (``block="cfg"``): one chunk of ``2 * branch``
+        joint rows, the positive branch's first, the five projections and the two norms once over both
+        (``moss_block.Block(branches=2)``: a layer's weights are read once for both branches) and the attention as one
+        item set per branch, each on its own cache (`moss_block.set_chunk`: no row sees the other branch's keys).
+
+        The negative branch's skipped blocks (`SKIP_LAYERS`) are the host's: before the block's dispatch the branch's
+        stream is read back and after it written back (the block's layer ran it for the positive branch's rows only) -
+        the same stream the block would have left, without a second program.
+
+        Returns the two branches' velocities, (H*W, 128) fp32 each; ``pass_ms`` the single forward's ms."""
+        assert self.merged, "block='cfg' only"
+        blk = self.m2
+        t0 = time.perf_counter()
+        n, video = self.branch, self.video
+        blk.set_step(mod)  # (the norms' folds and the gates for every layer; one buffer for both branches)
+        angles = np.concatenate([ST.joint_angles(self.height, self.width, pos_len, n),
+                                 ST.joint_angles(self.height, self.width, neg_len, n)])
+        blk.set_chunk((video + pos_len, video + neg_len), angles)  # (each branch's own cache and its key window)
+        x128 = np.zeros((self.tokens, P.PATCH_EMBED.K), np.float32)  # (the video rows' latents, both branches' the same)
+        x128[:video] = patchify(latents, self.height, self.width)
+        x128[n:n + video] = x128[:video]
+        stream = blk.embed(MC.x_panels(x128))
+        stream[video:n] = pos_rows[:self.text_pad]  # (the branches' text rows; the padding zero)
+        stream[n + video:] = neg_rows[:self.text_pad]
+        blk.write_stream(stream)
+        blk.ms = []
+        skip = set(self.skip_layers)
+        for layer in range(P.LAYERS):
+            keep = None
+            if layer in skip:  # (the negative branch's stream, as the layer found it)
+                keep = np.array(blk.read_h5()[n * P.D_MODEL:])
+            blk.run_layer(layer, timing=record)
+            if keep is not None:
+                blk.write_rows("H5", n, keep)
+        rows = np.asarray(blk.read_h5(), np.float32).reshape(self.tokens, P.D_MODEL)
+        cond = self.head(rows[:video], head_mod)
+        uncond = self.head(rows[n:n + video], head_mod)
+        self._last_ms = (time.perf_counter() - t0) * 1e3
+        self._last_layers = float(sum(blk.ms) * 1e3)
+        return cond, uncond
+
     # ---- the sampling loop
 
     def sample(self, positive: np.ndarray, negative: np.ndarray, *, seed: int = 0, latents: np.ndarray | None = None,
@@ -226,11 +287,15 @@ class ImagePipeline:
             ts = time.perf_counter()
             mod = MC.step_modulation(self.path, float(timestep))
             head_mod = MC.head_modulation(self.path, float(timestep))
-            cond = self.forward(latents, pos_rows, self.video + pos_len, mod, head_mod)
-            t[f"step{i}.cond_ms"] = self.pass_ms()
-            uncond = self.forward(latents, neg_rows, self.video + neg_len, mod, head_mod,
-                                  skip_layers=self.skip_layers)
-            t[f"step{i}.uncond_ms"] = self.pass_ms()
+            if self.merged:  # (the two branches' one forward: both predictions from the one pass)
+                cond, uncond = self.forward_cfg(latents, pos_rows, pos_len, neg_rows, neg_len, mod, head_mod)
+                t[f"step{i}.cfg_ms"] = self.pass_ms()
+            else:
+                cond = self.forward(latents, pos_rows, self.video + pos_len, mod, head_mod)
+                t[f"step{i}.cond_ms"] = self.pass_ms()
+                uncond = self.forward(latents, neg_rows, self.video + neg_len, mod, head_mod,
+                                      skip_layers=self.skip_layers)
+                t[f"step{i}.uncond_ms"] = self.pass_ms()
             # (the CFG combination fp32, as the official: the positive and negative predictions, then the Euler)
             velocity = unpatchify(uncond + self.guidance * (cond - uncond), self.height, self.width)
             latents = euler(latents, velocity, float(sigmas_[i]), float(sigmas_[i + 1]))

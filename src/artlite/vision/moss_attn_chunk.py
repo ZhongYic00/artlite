@@ -106,6 +106,9 @@ def parts(tokens: int, video: int = 0) -> tuple[int, ...]:
     return tuple(out)
 
 
+chunk_parts = parts  # (``ChunkAttention.__init__``'s ``parts`` parameter shadows the module's function)
+
+
 class ChunkAttention:
     """The block's attention of a chunk of ``tokens`` (64-query passes over the chunk's cache): the prep and the
     three heads' attentions. The DiT's joint sequence is one chunk (the video rows then the text's).
@@ -118,40 +121,56 @@ class ChunkAttention:
     SEG slices. The cache is one device buffer the preps write their groups of, no KV between them.
     A chunk of at most 2048 rows is one dispatch (``fused``, ``run``); a larger one's pieces each carry one part's
     prep or its three attentions (``splits``: a ``Library``'s program; two preps in one dispatch refuse to compile
-    besides, the shim tile's 16 BDs)."""
+    besides, the shim tile's 16 BDs).
 
-    def __init__(self, tokens: int = TOKENS, *, parts: tuple[int, ...] | None = None) -> None:
+    ``branches`` > 1: the CFG branches in one chunk (``moss_block.Block(branches=)``: the block's five projections and
+    two norms run once over ``branches * chunk`` rows). The attention is per branch a *copy* of the chunk's designs
+    (``branches`` chunks of ``chunk`` rows each, the same designs and the same parts): every item's arguments are
+    byte slices, the branch's own cache (``KV``), its QS slab, its A panels, its SEG rows and its cos / sin rows
+    (``CS``); the designs' scratchpad parameters are relative to those slices, so the branches' preps share one design
+    (their P_CS / P_KV the same) and the parts' cache groups stay one buffer per branch. ``seg`` / ``params`` take one
+    real row count per branch (``valid_b``: the branch's own keys; the parameters' key count the longest branch's).
+    ``branches`` > 1 with ``parts`` > 1: every branch and part a piece of its own (the preps are told apart by their
+    part's parameter names, one dispatch the second's shim BDs cannot hold); the CFG path at 512 x 512 (``parts`` 1)
+    keeps both branches' preps in one piece (one design, one configuration)."""
+
+    def __init__(self, tokens: int = TOKENS, *, parts: tuple[int, ...] | None = None, branches: int = 1) -> None:
         s, s1 = shape(), attn_shape()
-        assert tokens % s.pg == 0 and s.pg == PG
-        self.tokens = tokens
-        self.parts: tuple[int, ...] = tuple(parts) if parts else (tokens,)
-        assert sum(self.parts) == tokens and all(0 < p <= PREP_TOKENS and p % s.pg == 0 for p in self.parts), self.parts
+        assert branches >= 1 and tokens % branches == 0, (tokens, branches)
+        self.branches, self.chunk = branches, tokens // branches  # (a branch's rows: the chunk its designs see)
+        assert self.chunk % s.pg == 0 and s.pg == PG
+        self.tokens = tokens  # (the block's rows: ``branches`` chunks of ``chunk``)
+        self.parts: tuple[int, ...] = tuple(parts) if parts else chunk_parts(self.chunk, self.chunk - 64)
+        assert sum(self.parts) == self.chunk and all(0 < p <= PREP_TOKENS and p % s.pg == 0 for p in self.parts), self.parts
         self.bases = self.prep_bases = tuple(itertools.accumulate((0, *self.parts[:-1])))  # (each part's first row)
-        self.groups = tokens // s.pg
-        self.passes = tokens // PG  # (64 queries a pass)
+        self.groups = self.chunk // s.pg
+        self.passes = self.chunk // PG  # (64 queries a pass)
         self.kv_bytes = self.groups * s.group  # (one head's cache)
-        self.preps = [PA.PrepOperator(T=p, shape=s, layout=layout(), kv_bytes=self.kv_bytes, cs_positions=tokens,
-                                      norm=True, eps=EPS, part=k) for k, p in enumerate(self.parts)]
-        self.attns = [[PA.AttnOperator(T=p, shape=s1, kv_bytes=self.kv_bytes, causal=False, keys=tokens, qs_heads=HPC,
-                                       qs_head=h, kv_heads=HEADS, kv_head0=h, kv_head_step=HPC, a_heads=HEADS,
-                                       a_head0=h, a_head_step=HPC) for h in range(HPC)] for p in self.parts]
+        self.preps = [PA.PrepOperator(T=p, shape=s, layout=layout(), kv_bytes=self.kv_bytes,
+                                      cs_positions=self.chunk, norm=True, eps=EPS, part=k)
+                      for k, p in enumerate(self.parts)]
+        self.attns = [[PA.AttnOperator(T=p, shape=s1, kv_bytes=self.kv_bytes, causal=False, keys=self.chunk,
+                                       qs_heads=HPC, qs_head=h, kv_heads=HEADS, kv_head0=h, kv_head_step=HPC,
+                                       a_heads=HEADS, a_head0=h, a_head_step=HPC) for h in range(HPC)]
+                      for p in self.parts]
         self.prep = self.preps[0]  # (the chunk's; the parts' shared shapes)
-        self.n_a = sum(part[0].n_a for part in self.attns)  # (each design's A argument is its rows' whole head row)
-        self.n_qs = sum(p.n_qs for p in self.preps)
-        self.n_kv = self.attns[0][0].n_kv
-        self.n_seg = sum(part[0].n_seg for part in self.attns)
+        self.n_a = sum(part[0].n_a for part in self.attns)  # (a branch's A: each design's argument its rows' head row)
+        self.n_qs = sum(p.n_qs for p in self.preps)  # (a branch's QS slab)
+        self.n_kv = self.attns[0][0].n_kv  # (a branch's cache)
+        self.n_seg = sum(part[0].n_seg for part in self.attns)  # (a branch's SEG)
+        self.n_cs = self.prep.n_cs  # (a branch's cos / sin rows)
         N = self.prep.layout.N
         self.g_off = tuple(b * N for b in self.prep_bases)  # (bf16 elements of a prep chunk's first)
         self.qs_off = tuple(b // 8 * COLS * s.tgu // 2 for b in self.prep_bases)
         self.a_off = tuple(b * HEADS * HD * 9 // 16 for b in self.bases)
         self.seg_off = tuple(sum(self.attns[j][0].n_seg for j in range(k)) for k in range(len(self.parts)))
         self.splits = ([] if len(self.parts) == 1 else  # (a piece a prep, then a part's three attentions)
-                       [*range(1, len(self.parts))] + [len(self.parts)]
-                       + [len(self.parts) + HPC * k for k in range(1, len(self.parts))])
+                       [*range(1, branches * len(self.parts))]
+                       + [branches * len(self.parts) + HPC * g for g in range(branches * len(self.parts))])
         self.ms: list[tuple[float, float]] = []  # (step, dispatch)
         self.o = np.zeros((tokens, DM), np.float32)
         self.fused = None
-        if len(self.preps) == 1 and len(self.parts) == 1:  # (one dispatch: the chunk's 512-token form)
+        if branches == 1 and len(self.preps) == 1:  # (one dispatch: the chunk's 512-token form)
             self.fused = FusedOperator(name=f"moss_attn_chunk{tokens}", runlist=self.items(),
                                        buffer_sizes=self.sizes(),
                                        input_args=["G", "CS", "NW", "SEG"], output_args=["A"]).compile()
@@ -162,10 +181,12 @@ class ChunkAttention:
         return [*self.preps, *[a for part in self.attns for a in part]]
 
     def sizes(self) -> dict[str, int]:
-        """Bytes of the chunk's buffers: G, CS, NW, QS, KV, A, SEG."""
+        """Bytes of the block's buffers: G (the whole chunk's rows), the attention's -- CS, QS, KV, A, SEG -- one
+        branch's each per branch, and NW (one object, the same gammas for every branch)."""
         N = self.prep.layout.N
-        return {"G": 2 * self.tokens * N, "CS": 2 * self.prep.n_cs, "NW": self.prep.nw_bytes(HD),
-                "QS": 2 * self.n_qs, "KV": 2 * self.n_kv, "A": 2 * self.n_a, "SEG": 2 * self.n_seg}
+        b = self.branches
+        return {"G": 2 * self.tokens * N, "CS": 2 * b * self.n_cs, "NW": self.prep.nw_bytes(HD),
+                "QS": 2 * b * self.n_qs, "KV": 2 * b * self.n_kv, "A": 2 * b * self.n_a, "SEG": 2 * b * self.n_seg}
 
     @staticmethod
     def _slice(name: str, start: int, n: int, total: int) -> str:
@@ -174,36 +195,56 @@ class ChunkAttention:
 
     def items(self, *, g: str = "G", cs: str = "CS", qs: str = "QS", kv: str = "KV", nw: str = "NW", a: str = "A",
               seg: str = "SEG") -> list:
-        """The chunk's items (a runlist): its prep chunks (their G and QS slices) first, then every part's three head
-        designs (its QS, A and SEG slices, the whole cache)."""
+        """The chunk's items (a runlist): its prep chunks (their G, CS and QS slices) first, then every branch's every
+        part's three head designs (its QS, A and SEG slices; its own cache)."""
         N = self.prep.layout.N
+        total = self.branches
         out = []
-        for k, prep in enumerate(self.preps):
-            out.append((prep, self._slice(g, self.g_off[k], self.parts[k] * N, self.tokens * N), cs,
-                        self._slice(qs, self.qs_off[k], prep.n_qs, self.n_qs), kv, nw))
-        for k, heads in enumerate(self.attns):
-            for at in heads:
-                out.append((at, self._slice(qs, self.qs_off_of(self.bases[k]), at.n_qs, self.n_qs), kv,
-                            self._slice(a, self.a_off[k], at.n_a, self.n_a),
-                            self._slice(seg, self.seg_off[k], at.n_seg, self.n_seg)))
+        for branch in range(total):  # (a branch's rows: its G, CS, QS, KV, A and SEG byte ranges)
+            g0 = branch * self.chunk * N
+            for k, prep in enumerate(self.preps):
+                out.append((prep, self._slice(g, g0 + self.g_off[k], self.parts[k] * N, self.tokens * N),
+                            self._slice(cs, branch * self.n_cs, self.n_cs, total * self.n_cs),
+                            self._slice(qs, branch * self.n_qs + self.qs_off[k], prep.n_qs, total * self.n_qs),
+                            self._slice(kv, branch * self.n_kv, self.n_kv, total * self.n_kv), nw))
+        for branch in range(total):
+            for k, heads in enumerate(self.attns):
+                for at in heads:
+                    out.append((at,
+                                self._slice(qs, branch * self.n_qs + self.qs_off_of(self.bases[k]), at.n_qs,
+                                            total * self.n_qs),
+                                self._slice(kv, branch * self.n_kv, self.n_kv, total * self.n_kv),
+                                self._slice(a, branch * self.n_a + self.a_off[k], at.n_a, total * self.n_a),
+                                self._slice(seg, branch * self.n_seg + self.seg_off[k], at.n_seg,
+                                            total * self.n_seg)))
         return out
 
     def qs_off_of(self, base: int) -> int:
         """bf16 of a row's first token group in QS."""
         return base // 8 * COLS * self.prep.shape.tgu // 2
 
-    def params(self, valid: int) -> dict[str, int]:
+    def valids(self, valid: int | tuple[int, ...]) -> tuple[int, ...]:
+        """One real row count per branch (``valid``: the same for every branch; a branch's ≤ ``chunk``)."""
+        vals = (valid,) * self.branches if not isinstance(valid, (tuple, list)) else tuple(int(v) for v in valid)
+        assert len(vals) == self.branches and all(0 < int(v) <= self.chunk for v in vals), (vals, self.chunk)
+        return tuple(int(v) for v in vals)
+
+    def params(self, valid: int | tuple[int, ...]) -> dict[str, int]:
         """The dispatch's scratchpad parameters: each prep chunk's cache-group and cos / sin offsets (its own names),
-        and the attentions' keys (``valid`` ≤ ``tokens``: the padded text rows masked)."""
+        and the attentions' keys (the longest branch's real rows; every branch's SEG hi its own: the padded text rows
+        masked)."""
         out: dict[str, int] = {}
         for k, prep in enumerate(self.preps):
             out |= prep.params(self.prep_bases[k])
-        out |= self.attns[0][0].set_params((int(valid),))
+        out |= self.attns[0][0].set_params((max(self.valids(valid)),))
         return out
 
-    def seg(self, valid: int) -> np.ndarray:
-        """The SEG argument's bytes of the whole chunk: the parts' passes in order (every row its keys 0 .. valid)."""
-        return np.concatenate([part[0].set_seg((int(valid),)) for part in self.attns])
+    def seg(self, valid: int | tuple[int, ...]) -> np.ndarray:
+        """The SEG argument's bytes of the whole block: the branches' parts' passes in order (a branch's rows their keys
+        0 .. its ``valid``)."""
+        vals = self.valids(valid)
+        return np.concatenate([self.attns[k][0].set_seg((vals[branch],))
+                               for branch in range(self.branches) for k in range(len(self.parts))])
 
     # ---- one chunk
 
@@ -216,7 +257,8 @@ class ChunkAttention:
         GEMM). Returns the o rows (or the last one's), the A panels and the ms: ``ms`` (the ELF call alone) and
         ``step_ms`` (the hand-off + the call + the read-back)."""
         f = self.fused
-        q = np.asarray(q3).reshape(self.tokens, 3 * DM)
+        assert f is not None, "ChunkAttention.run: the one-branch one-part chunk's fused dispatch only (a block: ``items`` / ``Library``)"
+        q = np.asarray(q3).reshape(self.chunk, 3 * DM)
         q3 = (np.ascontiguousarray(q) if q.dtype == bfloat16 else
               np.ascontiguousarray(np.asarray(q, np.float32).astype(bfloat16)))
         cs = np.ascontiguousarray(cs_rows(np.asarray(angles, np.float32)))
