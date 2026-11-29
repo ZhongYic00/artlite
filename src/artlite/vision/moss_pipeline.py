@@ -16,9 +16,11 @@ the device and every layer's weights a byte offset of the preloaded BOs. The num
 the same order (the m2a and walk gates compare them byte for byte).
 
 The sequence is the model's: one chunk of ``H/16 * W/16`` video rows plus the text's — the attention's cache is the
-whole chunk (the design's 64-query passes over it, up to 64 passes: 4096 tokens), so a 1024 x 1024 frame's 4096 video
-rows alone reach the design's chunk ceiling and take its text's rows past it: this pipeline draws 512 x 512 (`T`
-1088 with 64 text rows) and reports what a larger frame would need.
+whole chunk; its designs hold 64-query passes, 64 of them (4096 rows), and its prep's G fill takes a shim tile's 16
+BDs at 2048 rows: a 1024 x 1024 frame's 4096 video rows and the text's 64 run as two attention parts, 2048 and 2112
+(``moss_attn_chunk.parts``), and the prep in three chunks, 2048, 2048 and the text's 64 (``prep_chunks``), each a
+dispatch of the block's program. This pipeline draws 512 x 512 (`T` 1088 with 64 text rows) and 1024 x 1024 (`T` 4160),
+whose latents the NPU decoder does not decode yet (its levels end at 512: ``vae="cpu"`` there).
 """
 
 from __future__ import annotations
@@ -29,6 +31,7 @@ from pathlib import Path
 
 import numpy as np
 
+from . import moss_attn_chunk as CA
 from . import moss_block as MB
 from . import moss_chain as MC
 from . import moss_image as MI
@@ -120,7 +123,8 @@ class ImagePipeline:
         assert text_pad % 64 == 0 and text_pad > 0, text_pad
         self.text_pad = text_pad
         self.tokens = self.video + text_pad  # (the joint sequence's rows)
-        assert self.tokens <= 64 * 64, (self.tokens, "the attention's design holds 4096 tokens")
+        self.parts = CA.parts(self.tokens, self.video)  # (the attention's: 4096 rows a design, the prep's 2048 a chunk)
+        assert sum(self.parts) == self.tokens and all(p <= CA.PREP_TOKENS for p in self.parts), self.parts
         self.steps, self.guidance, self.skip_layers = steps, guidance, tuple(skip_layers)
         assert vae in ("cpu", "npu"), vae
         self.vae = vae
@@ -135,10 +139,12 @@ class ImagePipeline:
         self.m2 = None  # (``moss_block.Block`` when block="m2")
         self.chain = None  # (``moss_chain.Chain`` when block="chain")
         if block == "m2":
-            self.m2 = MB.Block(self.tokens, model=self.model, image=MI.from_file(path, 0))
+            self.m2 = MB.Block(self.tokens, model=self.model, image=MI.from_file(path, 0), parts=self.parts)
             if preload:
                 self.m2.preload_sharded(path)
         else:
+            assert self.tokens <= CA.PREP_TOKENS, (  # (the chain's attention is one chunk, one dispatch)
+                self.tokens, "block='chain': the chunk attention's one-dispatch path holds 2048 rows; 'm2' does more")
             self.chain = MC.Chain(self.tokens, attention="chunk", model=self.model,
                                   image=MI.from_file(path, 0))
             if preload:

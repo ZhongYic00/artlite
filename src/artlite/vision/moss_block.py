@@ -146,18 +146,18 @@ class AddRowsOperator(ArtcOperator):
         return Program(NPU2(), rt, workers=workers).resolve_program()
 
 
-def operators(tokens: int = TOKENS) -> tuple[dict[str, list], CA.ChunkAttention]:
+def operators(tokens: int = TOKENS, *, parts: tuple[int, ...] | None = None) -> tuple[dict[str, list], CA.ChunkAttention]:
     """The block's operator objects, one entry each: the five GEMMs and the two norms (`moss_chain.operators`), the
-    chunk attention's prep and its three heads' attentions (`moss_attn_chunk`), and the add (one object: three
-    items, one design)."""
+    chunk attention's preps and its heads' attentions (`moss_attn_chunk`: one prep and three attentions up to 2048
+    rows, else ``parts``' preps and attentions), and the add (one object: three items, one design)."""
     ops = MC.operators(tokens)
-    attn = CA.ChunkAttention(tokens)
+    attn = CA.ChunkAttention(tokens, parts=parts or CA.parts(tokens, tokens - 64))
     return {
         "patch_embed": [ops["patch_embed"]],
         "add": [AddRowsOperator(size=tokens * D_MODEL)],
         "norm1": [ops["norm1"]],
         "qkv": [ops["qkv"]],
-        "attention": [attn.prep, *attn.attns],
+        "attention": attn.ops,
         "o": [ops["o"]],
         "norm2": [ops["norm2"]],
         "gate_up": [ops["gate_up"]],
@@ -173,14 +173,16 @@ class Block:
     NAME = "moss_block_paged"
 
     def __init__(self, tokens: int = TOKENS, *, model: dict | None = None,
-                 image: tuple[MI.MossImage, bytes] | None = None, seed: int = 11, build: bool = True) -> None:
+                 image: tuple[MI.MossImage, bytes] | None = None, seed: int = 11, build: bool = True,
+                 parts: tuple[int, ...] | None = None) -> None:
         """``model``: the weights dict of `moss_chain` (default: the synthetic seed-11 model); ``image``: the (image,
-        bytes) pair (default: the synthetic model's pack)."""
+        bytes) pair (default: the synthetic model's pack); ``parts``: the attention's parts (``moss_attn_chunk``;
+        default: one up to 4096 rows, else the video rows' halves with the text's appended to the last)."""
         self.tokens = tokens
         self.array = tokens * D_MODEL  # (bf16 elements of a token buffer: H1 / H1b / H3 / H5 ...)
         self.model = MC.weights(seed) if model is None else model
         self.img, self.blob = MC.pack(self.model["w"]) if image is None else image
-        self.group, self.attn = operators(tokens)
+        self.group, self.attn = operators(tokens, parts=parts)
         self.ops = [op for group in self.group.values() for op in group]
         self.lib = Library(self.NAME, self.ops)
         self.b: dict[str, object] = {}
@@ -232,8 +234,6 @@ class Block:
         """Allocate the BOs and write the step's static contents: the layer's image, the two gates, the two norms'
         gamma / shift, the attention's NW / CS / SEG, the video embedder's bias (broadcast per token) and the
         model's latents — the same contents `moss_chain.Chain` puts into its per-ELF buffers."""
-        prep, *attns = self.group["attention"]
-        attn0 = attns[0]
         qkv, o, gu, dn = (self.group[n][0] for n in ("qkv", "o", "gate_up", "down"))
         self._buf("X", self.group["patch_embed"][0].get_arg_spec()[0].nbytes)
         self._buf("IMG", len(self.blob))
@@ -241,13 +241,11 @@ class Block:
             self._buf(name, self.array * 2)
         self._buf("H2", self.group["norm1"][0].get_arg_spec()[3].nbytes)
         self._buf("Q3", qkv.get_arg_spec()[2].nbytes)
-        self._buf("QS", prep.get_arg_spec()[2].nbytes)
-        self._buf("KV", prep.get_arg_spec()[3].nbytes)
-        self._buf("NW", prep.get_arg_spec()[4].nbytes)
-        self._buf("CS", prep.get_arg_spec()[1].nbytes)
-        self.seg = self.group["attention"][1].set_seg((self.tokens,))
-        self._buf("SEG", self.seg.size)
-        self._buf("A", attn0.get_arg_spec()[2].nbytes)
+        sizes = self.attn.sizes()
+        for name in ("QS", "KV", "NW", "CS", "SEG"):  # (the attention's: the parts' totals)
+            self._buf(name, sizes[name])
+        self.seg = self.attn.seg(self.tokens)
+        self._buf("A", sizes["A"])
         self._buf("GATE_O", o.get_arg_spec()[3].nbytes)
         self._buf("GATE_D", dn.get_arg_spec()[3].nbytes)
         for name in ("G1", "T1", "G2", "T2"):
@@ -295,15 +293,13 @@ class Block:
     def runlist(self) -> list:
         """The program's items' operators and buffer names (``Library.items`` resolves them to device addresses)."""
         pe, qkv, o, gu, dn = (self.img.at(n) for n in ("patch_embed", "qkv", "o", "gate_up", "down"))
-        prep, *attns = self.group["attention"]
         add = self.group["add"][0]
         sl = lambda x: f"IMG[{x[0]}:{x[0] + x[1]}]"
         return [(self.group["patch_embed"][0], "X", sl(pe), "H1"),
                 (add, "H1", "BIAS", "H1b"),
                 (self.group["norm1"][0], "H1b", "G1", "T1", "H2"),
                 (self.group["qkv"][0], "H2", sl(qkv), "Q3"),
-                (prep, "Q3", "CS", "QS", "KV", "NW"),
-                *[(a, "QS", "KV", "A", "SEG") for a in attns],
+                *self.attn.items(g="Q3"),
                 (self.group["o"][0], "A", sl(o), "H3o", "GATE_O"),
                 (add, "H3o", "H1b", "H3"),
                 (self.group["norm2"][0], "H3", "G2", "T2", "H4"),
@@ -319,14 +315,14 @@ class Block:
         x = (self.x if self.x is not None else self.latents(self.tokens)) if x is None else x
         if self.items_ is None:
             self.items_ = self.lib.items(self.runlist(), self.b)
-        prep, attn0 = self.group["attention"][0], self.group["attention"][1]
-        self.lib.set_params(prep.params(0) | attn0.set_params((self.tokens,)))
+        self.lib.set_params(self.attn.params(self.tokens))
         self._write("X", x)
         raw = [b._raw for b in self.b.values()]
+        splits = [4 + i for i in self.attn.splits]  # (its items start after the patch embed, the bias, norm1 and qkv)
         self.ms = []
         for k in range(1 + timing):
             t0 = time.perf_counter()
-            self.lib.run(self.items_, bufs=raw)
+            self.lib.run(self.items_, splits=splits, bufs=raw)
             if k:
                 self.ms.append(time.perf_counter() - t0)
         out = {name: self._read(name) for name in self.OUTPUTS}
@@ -420,12 +416,10 @@ class Block:
         for name in WEIGHT_BOS:
             _, off = self.pre.at(name, layer)
             w[name] = f"{self.wbase[name, layer // self.pre.per[name]]}[{off}:{off + self.pre.sizes[name]}]"
-        prep, *attns = self.group["attention"]
         add = self.group["add"][0]
         return [(self.group["norm1"][0], stream, span(g1, self.arow), span(t1, self.arow), "H2"),
                 (self.group["qkv"][0], "H2", w["qkv"], "Q3"),
-                (prep, "Q3", "CS", "QS", "KV", f"NWL[{n0}:{n0 + self.nwstep}]"),
-                *[(a, "QS", "KV", "A", "SEG") for a in attns],
+                *self.attn.items(g="Q3", nw=f"NWL[{n0}:{n0 + self.nwstep}]"),
                 (self.group["o"][0], "A", w["o"], "H3o", span(go, self.gate)),
                 (add, "H3o", stream, "H3"),
                 (self.group["norm2"][0], "H3", span(g2, self.arow), span(t2, self.arow), "H4"),
@@ -462,10 +456,9 @@ class Block:
     def set_branch(self, valid: int, angles: np.ndarray) -> None:
         """A branch's chunk: its cos / sin rows (CS) and token count (`SEG`, the attention's parameters) - the writes
         `moss_attn_chunk.ChunkAttention.run` makes per call."""
-        prep, attn0 = self.group["attention"][0], self.group["attention"][1]
         self._write("CS", CA.cs_rows(np.asarray(angles, np.float32)), raw=True)
-        self._write("SEG", attn0.set_seg((int(valid),)), raw=True)
-        self.lib.set_params(prep.params(0) | attn0.set_params((int(valid),)))
+        self._write("SEG", self.attn.seg(int(valid)), raw=True)
+        self.lib.set_params(self.attn.params(int(valid)))
 
     def embed(self, x: np.ndarray | None = None) -> np.ndarray:
         """The joint stream's video rows: the patch embed and the video embedder's bias as one dispatch of two items,
@@ -482,10 +475,23 @@ class Block:
         """The joint sequence into ``H1b`` (the first layer's input): the video rows' patch-embed C and the text's."""
         self._write("H1b", np.asarray(rows, np.float32).reshape(self.tokens, D_MODEL))
 
+    def write_rows(self, name: str, start: int, rows: np.ndarray) -> None:
+        """``rows`` (n, D_MODEL) into the buffer's rows from ``start``: a chunk's part written alone (the CFG merge's
+        skipped layer leaves the negative branch's rows as the layer found them)."""
+        a = np.ascontiguousarray(np.asarray(rows))
+        if a.dtype != bfloat16:
+            a = a.astype(bfloat16)
+        a = a.reshape(-1).view(np.uint8)
+        off = start * D_MODEL * 2
+        b = self.b[name]
+        b._raw.map()[off:off + a.size] = a.reshape(-1)
+        b._raw.sync_to_device()
+
     def run_layer(self, layer: int, *, timing: bool = False) -> None:
         """One layer's dispatch (its weights' addresses, nothing written by the host before it): the dispatch's ms."""
         t0 = time.perf_counter()
-        self.lib.run(self.layer_items[layer], bufs=self.refs)
+        splits = [2 + i for i in self.attn.splits]  # (its items start after norm1 and qkv)
+        self.lib.run(self.layer_items[layer], splits=splits, bufs=self.refs)
         if timing:
             self.ms.append(time.perf_counter() - t0)
 

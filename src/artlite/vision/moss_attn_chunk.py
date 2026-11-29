@@ -29,10 +29,17 @@ the DiT's (`adaln.rope_rot`: pairs (i, i + 64)), its angles the chunk's (`adaln.
 are the tokens' [cos 64 | sin 64] fp32).
 
 The block has no output gate. `o` comes back as the o GEMM's A: bfp16 panels of the 24 heads' 128 dims per token.
+
+A chunk past 4096 rows (1024 x 1024: 4096 video rows and the text's) runs as ``parts``: two preps build the chunk's
+cache groups (the second its ``P_KV`` offset, groups 32 .. 64), and each part's three attentions read the whole chunk's
+cache (``keys``; every row every key) over its own rows -- the parts' designs in one dispatch, their scratchpad
+parameters told apart by name (``PrepOperator(part=)``), their QS / A / SEG arguments byte slices of the chunk's
+(``fused.layout``). No KV moves between the parts: the cache is one device buffer both preps write their groups of.
 """
 
 from __future__ import annotations
 
+import itertools
 import time
 
 import numpy as np
@@ -75,31 +82,128 @@ def cs_rows(angles: np.ndarray) -> np.ndarray:
     return np.concatenate([c, s], 1).astype(np.float32)
 
 
+PREP_TOKENS = 2048  # (a part's rows: the prep's G fill issues 3 chained BDs a 512-token task and 4 more, a shim
+# tile's 16; a 2112-row prep refuses to compile -- "Too many simultaneously active buffer descriptors on tile (0,0)")
+
+
+def parts(tokens: int, video: int = 0) -> tuple[int, ...]:
+    """The parts a joint chunk of ``tokens`` rows (``video`` of them the frame's, the text's after) runs as: each at
+    most ``PREP_TOKENS`` rows and a cache group's multiple; the video rows split evenly, the text's appended to the last
+    part (a new one when it is full). A chunk of at most 2048 rows is one part; 4096 + 64 -> (2048, 2048, 64) (the
+    text's 64 rows can not join the second: 2112 rows of prep refuse to compile)."""
+    s = shape()
+    if tokens <= PREP_TOKENS:
+        return (tokens,)
+    n = max(1, -(-video // PREP_TOKENS)) if video else 1
+    step = -(-(video // n) // s.pg) * s.pg  # (each part's video rows, a group multiple)
+    out = [step] * (n - 1)
+    rest = tokens - step * (n - 1)
+    if rest > PREP_TOKENS:
+        out += [PREP_TOKENS]
+        rest -= PREP_TOKENS
+    out.append(rest)
+    assert sum(out) == tokens and all(0 < p <= PREP_TOKENS and p % s.pg == 0 for p in out), out
+    return tuple(out)
+
+
 class ChunkAttention:
     """The block's attention of a chunk of ``tokens`` (64-query passes over the chunk's cache): the prep and the
-    three heads' attentions, one dispatch. The DiT's joint sequence is one chunk (the video rows then the text's)."""
+    three heads' attentions. The DiT's joint sequence is one chunk (the video rows then the text's).
 
-    def __init__(self, tokens: int = TOKENS) -> None:
+    ``parts``: the chunk's parts (``parts(tokens, video)``: each at most 2048 rows -- the prep's ceiling, its G fill's
+    chained BDs on a shim tile's 16 -- and a cache group's multiple; a chunk of at most 2048 rows one part). A part's
+    prep builds its own cache groups (its ``P_KV``, the chunk's group offset) and its QS slab ([column][its token
+    group][head][unit]: its column stride is its own token groups), and its three attentions read the *whole* chunk's
+    cache (``AttnOperator(keys=)``: every row every key, the SEG hi the valid row count) over that slab and its A /
+    SEG slices. The cache is one device buffer the preps write their groups of, no KV between them.
+    A chunk of at most 2048 rows is one dispatch (``fused``, ``run``); a larger one's pieces each carry one part's
+    prep or its three attentions (``splits``: a ``Library``'s program; two preps in one dispatch refuse to compile
+    besides, the shim tile's 16 BDs)."""
+
+    def __init__(self, tokens: int = TOKENS, *, parts: tuple[int, ...] | None = None) -> None:
         s, s1 = shape(), attn_shape()
         assert tokens % s.pg == 0 and s.pg == PG
         self.tokens = tokens
+        self.parts: tuple[int, ...] = tuple(parts) if parts else (tokens,)
+        assert sum(self.parts) == tokens and all(0 < p <= PREP_TOKENS and p % s.pg == 0 for p in self.parts), self.parts
+        self.bases = self.prep_bases = tuple(itertools.accumulate((0, *self.parts[:-1])))  # (each part's first row)
         self.groups = tokens // s.pg
         self.passes = tokens // PG  # (64 queries a pass)
         self.kv_bytes = self.groups * s.group  # (one head's cache)
-        self.prep = PA.PrepOperator(T=tokens, shape=s, layout=layout(), kv_bytes=self.kv_bytes, cs_positions=tokens,
-                                    norm=True, eps=EPS)
-        self.attns = [PA.AttnOperator(T=tokens, shape=s1, kv_bytes=self.kv_bytes, causal=False, qs_heads=HPC,
-                                     qs_head=k, kv_heads=HEADS, kv_head0=k, kv_head_step=HPC, a_heads=HEADS,
-                                     a_head0=k, a_head_step=HPC) for k in range(HPC)]
-        self.n_a = self.attns[0].n_a
-        self.n_qs = self.prep.n_qs
-        self.n_kv = self.attns[0].n_kv
-        self.n_seg = self.attns[0].n_seg
-        runlist = [(self.prep, "G", "CS", "QS", "KV", "NW")] + [(a, "QS", "KV", "A", "SEG") for a in self.attns]
-        self.fused = FusedOperator(name=f"moss_attn_chunk{tokens}", runlist=runlist,
-                                   input_args=["G", "CS", "NW", "SEG"], output_args=["A"]).compile()
+        self.preps = [PA.PrepOperator(T=p, shape=s, layout=layout(), kv_bytes=self.kv_bytes, cs_positions=tokens,
+                                      norm=True, eps=EPS, part=k) for k, p in enumerate(self.parts)]
+        self.attns = [[PA.AttnOperator(T=p, shape=s1, kv_bytes=self.kv_bytes, causal=False, keys=tokens, qs_heads=HPC,
+                                       qs_head=h, kv_heads=HEADS, kv_head0=h, kv_head_step=HPC, a_heads=HEADS,
+                                       a_head0=h, a_head_step=HPC) for h in range(HPC)] for p in self.parts]
+        self.prep = self.preps[0]  # (the chunk's; the parts' shared shapes)
+        self.n_a = sum(part[0].n_a for part in self.attns)  # (each design's A argument is its rows' whole head row)
+        self.n_qs = sum(p.n_qs for p in self.preps)
+        self.n_kv = self.attns[0][0].n_kv
+        self.n_seg = sum(part[0].n_seg for part in self.attns)
+        N = self.prep.layout.N
+        self.g_off = tuple(b * N for b in self.prep_bases)  # (bf16 elements of a prep chunk's first)
+        self.qs_off = tuple(b // 8 * COLS * s.tgu // 2 for b in self.prep_bases)
+        self.a_off = tuple(b * HEADS * HD * 9 // 16 for b in self.bases)
+        self.seg_off = tuple(sum(self.attns[j][0].n_seg for j in range(k)) for k in range(len(self.parts)))
+        self.splits = ([] if len(self.parts) == 1 else  # (a piece a prep, then a part's three attentions)
+                       [*range(1, len(self.parts))] + [len(self.parts)]
+                       + [len(self.parts) + HPC * k for k in range(1, len(self.parts))])
         self.ms: list[tuple[float, float]] = []  # (step, dispatch)
         self.o = np.zeros((tokens, DM), np.float32)
+        self.fused = None
+        if len(self.preps) == 1 and len(self.parts) == 1:  # (one dispatch: the chunk's 512-token form)
+            self.fused = FusedOperator(name=f"moss_attn_chunk{tokens}", runlist=self.items(),
+                                       buffer_sizes=self.sizes(),
+                                       input_args=["G", "CS", "NW", "SEG"], output_args=["A"]).compile()
+
+    @property
+    def ops(self) -> list:
+        """The distinct operators of the chunk (a ``Library``'s entries): the preps, then every part's attentions."""
+        return [*self.preps, *[a for part in self.attns for a in part]]
+
+    def sizes(self) -> dict[str, int]:
+        """Bytes of the chunk's buffers: G, CS, NW, QS, KV, A, SEG."""
+        N = self.prep.layout.N
+        return {"G": 2 * self.tokens * N, "CS": 2 * self.prep.n_cs, "NW": self.prep.nw_bytes(HD),
+                "QS": 2 * self.n_qs, "KV": 2 * self.n_kv, "A": 2 * self.n_a, "SEG": 2 * self.n_seg}
+
+    @staticmethod
+    def _slice(name: str, start: int, n: int, total: int) -> str:
+        """A buffer or its byte range ``start .. start + n`` (whole where it covers it; the elements are bf16's)."""
+        return name if start == 0 and n == total else f"{name}[{2 * start}:{2 * (start + n)}]"
+
+    def items(self, *, g: str = "G", cs: str = "CS", qs: str = "QS", kv: str = "KV", nw: str = "NW", a: str = "A",
+              seg: str = "SEG") -> list:
+        """The chunk's items (a runlist): its prep chunks (their G and QS slices) first, then every part's three head
+        designs (its QS, A and SEG slices, the whole cache)."""
+        N = self.prep.layout.N
+        out = []
+        for k, prep in enumerate(self.preps):
+            out.append((prep, self._slice(g, self.g_off[k], self.parts[k] * N, self.tokens * N), cs,
+                        self._slice(qs, self.qs_off[k], prep.n_qs, self.n_qs), kv, nw))
+        for k, heads in enumerate(self.attns):
+            for at in heads:
+                out.append((at, self._slice(qs, self.qs_off_of(self.bases[k]), at.n_qs, self.n_qs), kv,
+                            self._slice(a, self.a_off[k], at.n_a, self.n_a),
+                            self._slice(seg, self.seg_off[k], at.n_seg, self.n_seg)))
+        return out
+
+    def qs_off_of(self, base: int) -> int:
+        """bf16 of a row's first token group in QS."""
+        return base // 8 * COLS * self.prep.shape.tgu // 2
+
+    def params(self, valid: int) -> dict[str, int]:
+        """The dispatch's scratchpad parameters: each prep chunk's cache-group and cos / sin offsets (its own names),
+        and the attentions' keys (``valid`` ≤ ``tokens``: the padded text rows masked)."""
+        out: dict[str, int] = {}
+        for k, prep in enumerate(self.preps):
+            out |= prep.params(self.prep_bases[k])
+        out |= self.attns[0][0].set_params((int(valid),))
+        return out
+
+    def seg(self, valid: int) -> np.ndarray:
+        """The SEG argument's bytes of the whole chunk: the parts' passes in order (every row its keys 0 .. valid)."""
+        return np.concatenate([part[0].set_seg((int(valid),)) for part in self.attns])
 
     # ---- one chunk
 
@@ -130,9 +234,9 @@ class ChunkAttention:
             f.get_buffer("G")[:] = q3.reshape(-1)
             f.get_buffer("CS").view(np.uint8)[:] = cs.view(np.uint8).reshape(-1)
             f.get_buffer("NW").view(np.uint8)[:] = nw.view(np.uint8)
-            f.get_buffer("SEG").view(np.uint8)[:] = self.attns[0].set_seg((valid,))
+            f.get_buffer("SEG").view(np.uint8)[:] = self.seg(valid)
             f.sync_inputs()
-            f.set_params(self.prep.params(0) | self.attns[0].set_params((valid,)))
+            f.set_params(self.params(valid))
             t1 = time.perf_counter()
             f()
             t2 = time.perf_counter()

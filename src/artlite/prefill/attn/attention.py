@@ -66,7 +66,9 @@ class AttnOperator(ArtcOperator):
     row q sees the keys below the state's end S (``P_HK``) and its own keys lo .. hi - 1 (the SEG argument, ``set_seg``: an
     object per pass after the GATE object, per row lo then hi, int16): the state's rows and the padding's every key of
     the prompt, a question's rows the state's and their question's. Key chunks no row of a core sees are skipped, those
-    some row sees in part masked (-1e30).
+    some row sees in part masked (-1e30). ``keys``: the non-causal cache's positions (the default, T, a prompt's one
+    chunk; a chunk of more than a design's 4096 tokens runs as items of at most 4096 rows, each reading every key of
+    the one cache its parts built, ``PrepOperator(part=)``: its rows' SEG hi is ``keys``, not T).
 
     Sinks (``Shape.sink``: Flint's learned sink per query head, an extra logit with no value): the SK argument (``sinks``:
     the layer's, fp32 times log2 e) is stream B's first object of the chunk; each core keeps its column's heads' and
@@ -79,6 +81,7 @@ class AttnOperator(ArtcOperator):
     def __init__(self, *, T: int, shape: Shape, kv_bytes: int, kv_pad: int = 0, sub: int = 0,
                  ablate: tuple[str, ...] = (), window: int = 0, ring: int = 0, swa: int = 0, kv0: int = 0,
                  bcast: bool = True, causal: bool = True, part: int = 0, wrap: int = 0, ink: bool = False,
+                 keys: int = 0,
                  qs_heads: int = 0, qs_head: int = 0, kv_heads: int = 0, kv_head0: int = 0, kv_head_step: int = 1,
                  a_heads: int = 0, a_head0: int = 0, a_head_step: int = 0):
         """``ablate`` (timing experiments): kernel bodies compiled out ("qk", "soft", "pv": wrong results); "ev_<region>"
@@ -100,7 +103,7 @@ class AttnOperator(ArtcOperator):
         (its cores read the chunk's P_P8 and P_FQ plus the part's offsets, its fills' parameters are named with the suffix
         ``_<part>``, Inkling's but its far part's counts the chunk's with the part's offsets in the taps: a library's
         runtime sequence reads 32 at most; the cache holds the whole chunk's records before the first item:
-        ``PrepOperator``); ``wrap`` (sliding window): the cache a ring of that many groups, ``P_SW`` the chunk's
+        ``PrepOperator``); ``keys`` (non-causal: the cache's positions, see the class docstring); ``wrap`` (sliding window): the cache a ring of that many groups, ``P_SW`` the chunk's
         slot (``PrepOperator(wrap=)``); ``ink``: Inkling's attention (class docstring's "Inkling")."""
         s = shape
         self.ink = ink
@@ -117,6 +120,7 @@ class AttnOperator(ArtcOperator):
         assert self.pq <= 72, "a pass's segment starts in its object's first 72 values (stream B's walk)"
         self.T, self.shape, self.kv_bytes, self.kv_pad, self.ablate = T, s, kv_bytes, kv_pad, tuple(ablate)
         self.part, self.wrap = part, wrap
+        self.keys = keys or T
         self.qs_heads, self.qs_head = qs_heads or s.qh, qs_head
         self.kv_heads, self.kv_head0, self.kv_head_step = kv_heads or s.kvh, kv_head0, kv_head_step
         self.a_heads, self.a_head0, self.a_head_step = a_heads or COLS * s.qh, a_head0, a_head_step or s.qh
@@ -129,6 +133,7 @@ class AttnOperator(ArtcOperator):
                                   causal=causal)
         assert not (s.sink and (ring or self.mode.kind is Kind.NONCAUSAL)), "sinks: the causal and window designs"
         assert not part or self.mode.kind in (Kind.CAUSAL, Kind.SWA), "parts: the causal and sliding-window designs"
+        assert not keys or (self.nc and keys >= T and keys % s.pg == 0), (keys, "a non-causal cache: at least T, groups")
         if ring:
             assert mt_bytes(s, ring=ring, window=window, qb=self.qb) <= MT_BYTES, "a column's memory tile"
         self.oc = 2 if two_copies(self) is not None else 1  # (o's copies: ``l1_layout``)
@@ -307,7 +312,7 @@ class AttnOperator(ArtcOperator):
         (``sets``: bounds S, e1, .., en, as ``NpuModel.outputs`` takes them) -> per pass its rows' lo (values 0 ..) and
         hi (values 72 ..: stream B's walk puts them 288 bf16 into the unit) as int16: the state's rows and the padding's
         0, n; question k's e(k-1), ek."""
-        assert self.nc and len(sets) >= 1 and sets[0] >= 1 and list(sets) == sorted(sets) and sets[-1] <= self.T, sets
+        assert self.nc and len(sets) >= 1 and sets[0] >= 1 and list(sets) == sorted(sets) and sets[-1] <= self.keys, sets
         n = sets[-1]
         lo, hi = np.zeros(self.T, np.int16), np.full(self.T, n, np.int16)
         for a, b in itertools.pairwise(sets):

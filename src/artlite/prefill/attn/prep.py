@@ -99,10 +99,13 @@ class PrepOperator(ArtcOperator):
     pfx = kernel_prefix("pap")
 
     def __init__(self, *, T: int, shape: Shape, layout: Layout, kv_bytes: int, cs_positions: int, kv_pad: int = 0,
-                 norm: bool = False, eps: float = 1e-6, kv0: int = 0, wrap: int = 0):
+                 norm: bool = False, eps: float = 1e-6, kv0: int = 0, wrap: int = 0, part: int = 0):
         """``kv0``: the bytes of a KV head's cache before its group 0 (a sliding-window cache's guard); ``wrap``: the cache
         a ring of that many groups (``decode.attn_overlay.CacheKind.wrap``: group g at slot g % wrap, a chunk within one
-        turn of it), its offset ``P_KVR`` (the other caches' ``P_KV`` in the same programs)."""
+        turn of it), its offset ``P_KVR`` (the other caches' ``P_KV`` in the same programs). ``part``: this item's place
+        among the parts a chunk's prep runs as (each of at most 4096 tokens, all in one dispatch): its own ``P_CS`` /
+        ``P_KV`` names, so the parts' fills read their own positions and write their own cache groups
+        (``params``); its QS argument is a slice of the chunk's (``fused.layout``)."""
         s = shape
         assert T % s.pg == 0 and T // s.pg <= 64 and {"q", "k", "v"} <= set(layout.off)
         assert s.qh in (2, 3, 4) and s.used % 1152 == 0 and s.per in (1, 2)
@@ -110,9 +113,14 @@ class PrepOperator(ArtcOperator):
         assert s.per == 1 or (s.qh in (2, 4) and s.hd % (2 * 64) == 0), "two columns per KV head: a column's 2 or 4 heads"
         assert not s.gate or (s.per == 2 and "g" in layout.off), "the gates: the cores two columns of a KV head free"
         self.T, self.shape, self.layout, self.kv_bytes, self.cs_positions = T, s, layout, kv_bytes, cs_positions
-        self.kv_pad, self.norm, self.eps, self.kv0, self.wrap = kv_pad, norm, eps, kv0, wrap
+        self.kv_pad, self.norm, self.eps, self.kv0, self.wrap, self.part = kv_pad, norm, eps, kv0, wrap, part
         self.nq = [-(-s.qh // 2), s.qh // 2]  # (the Q cores' heads)
         super().__init__()
+
+    def _pn(self, name: str) -> str:
+        """A scratchpad parameter's name (``part``: a chunk's other parts write their own cache groups and read their
+        own cos / sin rows)."""
+        return f"{name}_{self.part}" if self.part else name
 
     @staticmethod
     def nw_bytes(hd: int) -> int:
@@ -155,8 +163,8 @@ class PrepOperator(ArtcOperator):
         g = p0 // s.pg
         if self.wrap:
             assert g % self.wrap + self.T // s.pg <= self.wrap, (p0, self.T, "a chunk across the ring's wrap")
-            return {P_CS: 2 * s.hd * p0, P_KVR: s.group // 2 * (g % self.wrap)}
-        return {P_CS: 2 * s.hd * p0, P_KV: s.group // 2 * g}
+            return {self._pn(P_CS): 2 * s.hd * p0, self._pn(P_KVR): s.group // 2 * (g % self.wrap)}
+        return {self._pn(P_CS): 2 * s.hd * p0, self._pn(P_KV): s.group // 2 * g}
 
     def get_mlir_artifact(self) -> Module:
         return self._pair_design() if self.shape.per == 2 else self._column_design()
@@ -178,7 +186,8 @@ class PrepOperator(ArtcOperator):
         k_k = Kernel(f"{p}_k", "kernel.o", [row_ty, cs_ty, ws_ty, kg_ty, np.int32] + ([np.int32] if s.hpc > 1 else []))
         k_v = Kernel(f"{p}_v", "kernel.o", [row_ty, vg_ty, np.int32] + ([np.int32] if s.hpc > 1 else []))
         k_prm = Kernel(f"{p}_prm", "kernel.o", [cs_ty, ws_ty]) if self.norm else None
-        p_cs, p_kv = ScratchpadParameter(P_CS, np.int32), ScratchpadParameter(P_KVR if self.wrap else P_KV, np.int32)
+        p_cs = ScratchpadParameter(self._pn(P_CS), np.int32)
+        p_kv = ScratchpadParameter(self._pn(P_KVR if self.wrap else P_KV), np.int32)
         n_tg, rg, n_grp = T // 8, s.rg, T // s.pg
 
         # per column and token group [Q core 0's rows | Q core 1's | K rows | V rows], split in the memtile
@@ -293,7 +302,8 @@ class PrepOperator(ArtcOperator):
         k_v = Kernel(f"{p}_v", "kernel.o", [row_ty, vg_ty, np.int32] + ([np.int32] if s.hpc > 1 else []))
         k_g = Kernel(f"{p}_g", "kernel.o", [gi_ty, go_ty]) if s.gate else None
         k_prm = Kernel(f"{p}_prm", "kernel.o", [cs_ty, ws_ty]) if self.norm else None
-        p_cs, p_kv = ScratchpadParameter(P_CS, np.int32), ScratchpadParameter(P_KVR if self.wrap else P_KV, np.int32)
+        p_cs = ScratchpadParameter(self._pn(P_CS), np.int32)
+        p_kv = ScratchpadParameter(self._pn(P_KVR if self.wrap else P_KV), np.int32)
         n_tg, rg, n_grp = T // 8, s.rg, T // s.pg
         gate = s.gate
 
