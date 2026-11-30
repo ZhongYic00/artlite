@@ -14,15 +14,17 @@ from artlite.vision import moss_block as MB
 from artlite.vision import moss_plan as P
 
 
-def test_the_block_is_twelve_designs_over_fourteen_items() -> None:
-    """The block's operators (one entry per library entry) and its program: 14 items over 12 entries; the buffer
-    aliases are the chain's host copies (A of qkv = C of norm1, G of the prep = C of qkv, A of o = the attention's A,
+def test_the_block_is_twelve_designs_over_thirteen_items() -> None:
+    """The block's operators (one entry per library entry) and its program: 13 items over 12 entries -- norm 2 is
+    ``add=True`` (the o's residual add and the norm in one item, its sum H3 the down's residual); the buffer aliases
+    are the chain's host copies (A of qkv = C of norm1, G of the prep = C of qkv, A of o = the attention's A panels,
     A of gate_up = C of norm2, A of down = C of gate_up)."""
     blk = MB.Block(build=False)
     assert len(blk.ops) == 12, len(blk.ops)
     rl = blk.runlist()
-    assert len(rl) == 14, len(rl)
-    assert sum(1 for op, *_ in rl if op is blk.group["add"][0]) == 3
+    assert len(rl) == 13, len(rl)
+    assert sum(1 for op, *_ in rl if op is blk.group["add"][0]) == 2, "the bias and the down's residual adds"
+    assert blk.group["norm2"][0].add, "norm 2 carries the o's residual add"
     names = [n for _, *ns in rl for n in ns]
     for x in ("H2", "A", "H4", "GU", "Q3", "H3", "H5"):
         assert x in names, x
@@ -30,8 +32,9 @@ def test_the_block_is_twelve_designs_over_fourteen_items() -> None:
     assert ("H2", "H2") == (rl[2][-1], rl[3][1])
     assert ("Q3", "Q3") == (rl[3][-1], rl[4][1])
     assert ("A", "A") == (rl[7][3], rl[8][1])
-    assert ("H4", "H4") == (rl[10][-1], rl[11][1])
-    assert ("GU", "GU") == (rl[11][-1], rl[12][1])
+    assert ("H4", "H4") == (rl[9][-1], rl[10][1])  # (norm 2's panels -> gate_up's A)
+    assert ("H3", "H3") == (rl[9][-2], rl[12][2])  # (norm 2's sum -> the down's residual add)
+    assert ("GU", "GU") == (rl[10][-1], rl[11][1])
 
 
 def test_the_block_buffers_hold_the_chain_s_layout() -> None:

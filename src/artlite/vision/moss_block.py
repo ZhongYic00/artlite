@@ -1,5 +1,6 @@
-"""The DiT block as **one** device program: the seven segments and the chunk attention, and the three host steps the
-chain does between them (the video embedder's bias and the two residuals), in one library ELF
+"""The DiT block as **one** device program: the seven segments and the chunk attention, and the host steps the chain
+does between them (the video embedder's bias and the down's residual as plain bf16 adds; the o's residual is norm 2's
+own add, ``PrefillNormOperator(add=True)``: one item, its sum and the norm), in one library ELF
 (``operators.fused.Library``) and one dispatch.
 
 The chain (`moss_chain.Chain`) runs eight ELFs (`patch_embed`, `norm1`, `qkv`, the chunk attention, `o`, `norm2`,
@@ -27,11 +28,13 @@ Buffer map (bytes; the layout the chain's own buffers have, `moss_chain.fused`; 
 | 4 | attn prep | Q3, CS, NW -> QS, KV |
 | 5-7 | attn 0..2 | QS, KV -> A (1 769 472, panels) |
 | 8 | o | A, GATE_O -> H3o (3 145 728) |
-| 9 | add | H3o + H1b -> H3 |
-| 10 | norm2 | H3, G2, T2 -> H4 (1 769 472, panels) |
-| 11 | gate_up | H4 -> GU (4 718 592, bfp16 panels) |
-| 12 | down | GU, GATE_D -> H5o (3 145 728) |
-| 13 | add | H5o + H3 -> H5 |
+| 9 | norm2 (add + norm) | H3o + H1b -> H3, H4 (1 769 472, panels) |
+| 10 | gate_up | H4 -> GU (4 718 592, bfp16 panels) |
+| 11 | down | GU, GATE_D -> H5o (3 145 728) |
+| 12 | add | H5o + H3 -> H5 |
+
+Thirteen items (the o's residual add is norm 2's: `PrefillNormOperator(add=True)` writes the sum H3 the down's
+residual reads, so the layer walk is eleven items).
 
 The weights are one BO (the layer's image, `moss_image`), each GEMM's W argument a slice of it at its region (the same
 bytes `moss_chain.load` copied into the per-ELF buffers). The gates and the norms' gamma / shift are the step's side
@@ -88,6 +91,7 @@ from ..operators import templating
 from ..operators.base import ArgSpec, ArtcOperator
 from ..operators.design import COLS, linear_tap
 from ..operators.fused import Library
+from ..prefill.norm.prefill_norm import PrefillNormOperator
 from . import adaln
 from . import moss_attn_chunk as CA
 from . import moss_chain as MC
@@ -195,6 +199,10 @@ def operators(tokens: int = TOKENS, *, rows: int = 0, parts: tuple[int, ...] | N
     attention's items one set a branch of the same designs (``ChunkAttention(branches=)``)."""
     assert tokens % branches == 0 and branches >= 1, (tokens, branches)
     ops = MC.operators(tokens)
+    # (norm 2 fused with the o's residual add: PrefillNormOperator(add=True) writes the sum (H3, the last add's
+    # operand) and the norm's panels (H4); its bf16 add is one rounding of the fp32 sum, bit for bit
+    # AddRowsOperator's -- ``tests/prefill/test_norm.py::test_prefill_norm_add_shift``)
+    ops["norm2"] = PrefillNormOperator(T=tokens, add=True, E=P.D_MODEL, eps=MC.EPS, cols=8, shift=True)
     rows = rows or tokens
     if rows != tokens:
         ops.update(MC.gemms(rows, chunk=chunk))  # (the GEMMs' M: whole chunks; the norms' T stays the sequence's)
@@ -391,8 +399,7 @@ class Block:
                 (self.group["qkv"][0], "H2", sl(qkv), "Q3"),
                 *self.attn.items(g="Q3"),
                 (self.group["o"][0], "A", sl(o), "H3o", "GATE_O"),
-                (add, "H3o", "H1b", "H3"),
-                (self.group["norm2"][0], "H3", "G2", "T2", "H4"),
+                (self.group["norm2"][0], "H3o", "H1b", "G2", "T2", "H3", "H4"),  # (its add = the o's residual)
                 (self.group["gate_up"][0], "H4", sl(gu), "GU"),
                 (self.group["down"][0], "GU", sl(dn), "H5o", "GATE_D"),
                 (add, "H5o", "H3", "H5")]
@@ -524,8 +531,8 @@ class Block:
                 (self.group["qkv"][0], "H2", w["qkv"], "Q3"),
                 *self.attn.items(g="Q3", nw=f"NWL[{n0}:{n0 + self.nwstep}]"),
                 (self.group["o"][0], "A", w["o"], "H3o", span(go, self.gate_o)),
-                (add, "H3o", stream, "H3"),
-                (self.group["norm2"][0], "H3", span(g2, self.arow), span(t2, self.arow), "H4"),
+                # (norm 2 with the o's residual add: its sum writes H3 for the down's residual, its panels H4)
+                (self.group["norm2"][0], "H3o", stream, span(g2, self.arow), span(t2, self.arow), "H3", "H4"),
                 (self.group["gate_up"][0], "H4", w["gate_up"], "GU"),
                 (self.group["down"][0], "GU", w["down"], "H5o", span(gd, self.gate_d)),
                 (add, "H5o", "H3", "H5")]
