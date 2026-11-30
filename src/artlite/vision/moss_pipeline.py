@@ -124,7 +124,7 @@ class ImagePipeline:
     def __init__(self, path: str, *, height: int = 512, width: int = 512, steps: int = STEPS,
                  guidance: float = GUIDANCE, skip_layers: tuple[int, ...] = SKIP_LAYERS, text_pad: int = 64,
                  timestep: float = 0.5, preload: bool = True, vae: str = "cpu", vae_dir: str | None = None,
-                 block: str = "chain", npu: object | None = None) -> None:
+                 block: str = "chain", npu: object | None = None, qb: int | None = None) -> None:
         """``text_pad``: the text rows the joint sequence carries (a 64-row multiple, the attention's cache group); a
         longer prompt needs a rebuild. ``preload``: every layer's bytes in the weight segments' BOs (5.35 GB,
         `moss_weights.PackedWeights`: packed in a background thread, or read from its blob, while this constructor's
@@ -164,7 +164,7 @@ class ImagePipeline:
         image = (MI.MossImage(), None) if self.weights is not None else MW.pack_layer(path, 0)
         if block in ("m2", "cfg"):
             self.m2 = MB.Block(self.tokens, model=self.model, image=image, parts=self.parts,
-                               branches=2 if self.merged else 1)
+                               branches=2 if self.merged else 1, qb=qb)
             if self.weights is not None:
                 self.m2.preload_sharded(path, weights=self.weights)
         else:

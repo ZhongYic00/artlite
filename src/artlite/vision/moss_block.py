@@ -179,7 +179,7 @@ def rows_padded(tokens: int) -> int:
 
 
 def operators(tokens: int = TOKENS, *, rows: int = 0, parts: tuple[int, ...] | None = None,
-              branches: int = 1) -> tuple[dict[str, list], CA.ChunkAttention]:
+              branches: int = 1, qb: int | None = None) -> tuple[dict[str, list], CA.ChunkAttention]:
     """The block's operator objects, one entry each: the five GEMMs and the two norms (`moss_chain.operators`), the
     chunk attention's preps and its heads' attentions (`moss_attn_chunk`: one prep and three attentions up to 2048
     rows, else ``parts``' preps and attentions), and the add (one object: three items, one design). ``rows``: the
@@ -192,7 +192,7 @@ def operators(tokens: int = TOKENS, *, rows: int = 0, parts: tuple[int, ...] | N
     if rows != tokens:
         ops.update(MC.gemms(rows))  # (the GEMMs' M: whole chunks; the norms' T stays the sequence's)
     attn = CA.ChunkAttention(tokens, parts=parts or CA.parts(tokens // branches, tokens // branches - 64),
-                             branches=branches)
+                             branches=branches, qb=qb)
     return {
         "patch_embed": [ops["patch_embed"]],
         "add": [AddRowsOperator(size=tokens * D_MODEL)],
@@ -215,12 +215,14 @@ class Block:
 
     def __init__(self, tokens: int = TOKENS, *, model: dict | None = None,
                  image: tuple[MI.MossImage, bytes] | None = None, seed: int = 11, build: bool = True,
-                 pad: bool = True, parts: tuple[int, ...] | None = None, branches: int = 1) -> None:
+                 pad: bool = True, parts: tuple[int, ...] | None = None, branches: int = 1,
+                 qb: int | None = None) -> None:
         """``model``: the weights dict of `moss_chain` (default: the synthetic seed-11 model); ``image``: the (image,
         bytes) pair (default: the synthetic model's pack); ``parts``: the attention's parts (``moss_attn_chunk``;
         default: one up to 2048 rows, else the video rows' halves with the text's appended to the last).
         ``branches``: the CFG branches of one chunk (the class docstring; ``tokens`` the whole chunk, each branch
-        ``tokens // branches`` rows and the attention's item size). ``pad``: the GEMMs' M is `rows_padded(tokens)`
+        ``tokens // branches`` rows and the attention's item size). ``qb``: the attentions' row blocks per head and
+        pass (``CA.ChunkAttention(qb)``: 4, 128-query passes, the multi-part chunk's; None: its default). ``pad``: the GEMMs' M is `rows_padded(tokens)`
         (whole token chunks: the weight reads once a chunk; default) or ``tokens`` (the divisibility-chosen m, the
         experiment's baseline: same arithmetic, 17 chunks at 1088 instead of 5)."""
         assert tokens % branches == 0 and branches >= 1, (tokens, branches)
@@ -232,7 +234,7 @@ class Block:
         self.array = tokens * D_MODEL  # (bf16 elements of a token buffer: H1b / H3 / H5 ...)
         self.model = MC.weights(seed) if model is None else model
         self.img, self.blob = MC.pack(self.model["w"]) if image is None else image  # (blob None: ``preload_sharded``)
-        self.group, self.attn = operators(tokens, rows=self.rows, parts=parts, branches=branches)
+        self.group, self.attn = operators(tokens, rows=self.rows, parts=parts, branches=branches, qb=qb)
         self.ops = [op for group in self.group.values() for op in group]
         self.cs_step = self.attn.n_cs * 2  # (a branch's cos / sin rows, bytes: ``set_chunk``'s write range per branch)
         self.lib = Library(self.NAME, self.ops)
