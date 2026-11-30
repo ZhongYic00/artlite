@@ -27,8 +27,8 @@ The sequence is the model's: one chunk of ``H/16 * W/16`` video rows plus the te
 whole chunk; its designs hold 64-query passes, 64 of them (4096 rows), and its prep's G fill takes a shim tile's 16
 BDs at 2048 rows: a 1024 x 1024 frame's 4096 video rows and the text's 64 run as attention parts of at most 2048 rows
 (``moss_attn_chunk.parts``: three preps, 2048, 2048 and the text's 64), each part a dispatch of the block's program.
-This pipeline draws 512 x 512 (`T` 1088 with 64 text rows) and 1024 x 1024 (`T` 4160), whose latents the NPU decoder
-does not decode yet (its levels end at 512: ``vae="cpu"`` there).
+This pipeline draws 512 x 512 (`T` 1088 with 64 text rows) and 1024 x 1024 (`T` 4160), and `models.moss.vae.NpuVae`
+decodes both (`vae="npu"`: one decoder a size, its levels by the latents' 64 or 128 px image).
 
 ``block="cfg"`` and the parts compose (``block="cfg"`` at 1024 x 1024: a branch's 4160 rows as its parts, two
 branches), but the pipeline's cfg path is its 512 x 512 form (the m2 path's numbers, one forward a step).
@@ -36,6 +36,7 @@ branches), but the pipeline's cfg path is its 512 x 512 form (the m2 path's numb
 
 from __future__ import annotations
 
+import gc
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -317,7 +318,8 @@ class ImagePipeline:
 
     def load_vae(self) -> float:
         """The NPU decoder on the pipeline's ``VisionDevice`` (one device for every decode; made here unless the
-        constructor was given one): its build and weights' load, in seconds."""
+        constructor was given one): its build for the pipeline's image size (``NpuVae``'s levels by the latents' size)
+        and weights' load, in seconds."""
         if self.vae != "npu":
             raise RuntimeError(f"vae={self.vae!r}: the CPU decoder is the reference out of process "
                                f"(tests/vision/moss_vae.py); build the pipeline with vae='npu'")
@@ -330,7 +332,7 @@ class ImagePipeline:
 
                 self.npu = VisionDevice()
                 self.npu.warm()
-            self._decoder = V.NpuVae(self.vae_dir, self.npu)
+            self._decoder = V.NpuVae(self.vae_dir, self.npu, height=self.height)
         dt = time.perf_counter() - t0
         self.timings["vae_load"] = dt
         return dt
@@ -369,3 +371,10 @@ class ImagePipeline:
         if self.m2 is not None:
             return self.m2.pre.bytes if self.m2.pre is not None else 0
         return self.chain.blobs.bytes if self.chain.blobs is not None else 0
+
+    def release_dit(self) -> None:
+        """Drop the DiT after its latents: its 5 GiB of weights and the 1024 VAE's 7.8 GiB of DDR images do not both fit
+        one process' memory at 1024 px (the sampling's timings stay in ``timings``; nothing of the DiT is used after)."""
+        self.m2 = self.chain = None
+        self.model = None
+        gc.collect()
