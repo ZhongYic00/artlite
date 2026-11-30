@@ -104,7 +104,8 @@ class Dataflow:
         # A strip of a core row: resident in the memtile and resent per pass when it fits next to the
         # column's B and C FIFOs, else refetched per pass in K chunks
         c_obj = m * no * 9 // 8 * geo.c_parts if cb else (m * geo.n_c + geo.c_tail) * 2
-        others = 2 * obj_w * 4 + 2 * geo.nrows * c_obj  # (B, C: depth 2)
+        others = 2 * obj_w * 4 + geo.c_l2 * geo.nrows * c_obj  # (B: depth 2; C: ``Geometry.c_l2`` objects)
+        assert geo.c_l2 >= 1, geo.c_l2
         a_res = m * K * 9 // 8 <= min(A_RESIDENT_MAX, MEMTILE_BYTES - others - 4096)
         ak = K if a_res else geo.kc
         # bfp16 panels (36 bf16 units) arrive [kt][token group g = 2 band + half][k-step][panel] (shim

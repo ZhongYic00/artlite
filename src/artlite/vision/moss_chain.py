@@ -42,7 +42,6 @@ from ..prefill.norm.prefill_norm import PrefillNormOperator
 from . import adaln
 from . import moss_attn as MA
 from . import moss_attn_chunk as Ca
-from . import moss_driver as DR
 from . import moss_image as MI
 from . import moss_plan as P
 from . import moss_weights as MW
@@ -60,15 +59,41 @@ def _col_bytes(rows_per_col: int, K: int) -> int:
     return (rows_per_col // P.ROWT) * (-(-K // KC)) * TILE_BYTES
 
 
-def _gemm(K: int, N: int, rows_per_col: int, passes: int, out_step: int, out_base: int, *, m: int = TOKENS,
-          gate: bool = False, silu: bool = False, act: str = "silu") -> GemmQOperator:
-    """A projection as the prefill GEMM the image's tiles pin: ``out_base`` a column's first output column (rows of
-    8 channels), ``out_step`` a pass's step (64 for a plain C, 32 for the gate up's 64-row passes); ``m``: the chain's
-    token rows (the joint sequence's)."""
+# (a forced token chunk (`moss_block.Block(chunk=)`): the tokens per core row (m = chunk / nrows) and, per
+# projection, the pass width (8-row tiles: n = 8 tiles) and the C FIFO's memtile depth. The m's are the largest whose
+# A strips stay resident in the memtile (``dataflow.a_res``: m * K * 9 / 8 <= 448 KB and <= the memtile's rest) next
+# to the column's B and C objects; ``c_l2`` 1 single-buffers C where the 432-486 KB strip needs the last 32 KB.
+# 448: 10 weight reads at 4480 rows (4160 -> 4480, 320 pad rows), every GEMM n 64 and its L1 layout pinned.
+# 384: 3 reads at 1088's 1152 rows (64 pad rows): the same, at 11 reads when 4160 rows are padded to 4224.
+# 512: 9 reads at 4608 rows, but at n 64 the 432 KB strips need C single-buffered *and* 6 KB more than the memtile
+# (526 336 B vs 524 288); n 32 (qkv / o, passes 36 / 12) is what fits -- measured slower than 448 (unpinned gate up,
+# 256 more pad rows), so 512 is kept as the chunk-count floor's experiment, not the recommendation.)
+CHUNK_PLANS = {
+    384: {"m": 96},
+    448: {"m": 112, "c_l2": {"qkv": 1, "o": 1, "gate_up": 1, "down": 1}},
+    512: {"m": 128, "tiles": {"qkv": 4, "o": 4}, "c_l2": {"qkv": 1, "o": 1}},
+}
+
+
+def chunk_plan(chunk: int) -> dict[str, object]:
+    """The GEMM keyword arguments of a forced token chunk ({}: the L1-chosen m, the default path)."""
+    return dict(CHUNK_PLANS.get(chunk, {}))
+
+
+def _gemm(K: int, N: int, rows_per_col: int, passes: int, out_step: int, out_base: int, *, tokens: int,
+          m: int = 0, tiles: int = P.ROWT, c_l2: int = 2, gate: bool = False, silu: bool = False,
+          act: str = "silu") -> GemmQOperator:
+    """A projection as the prefill GEMM the image's tiles pin: ``tokens`` the GEMM's M (the token rows, padded), ``m``
+    the tokens per core row (0: the operator's L1-chosen, the default path), ``tiles`` the pass width (8-row image
+    tiles: the MMUL's n = 8 tiles), ``c_l2`` the C FIFO's memtile depth; ``out_base`` a column's first output column
+    (rows of 8 channels), ``out_step`` a pass's step (n for a plain C, n / 2 for the gate up's pairs of 8-row gate and
+    up blocks)."""
     out_cols = [[out_base * c + out_step * p for p in range(passes)] for c in range(P.COLS)]
-    kw = {"fmt": "BFP16", "rows": P.ROWT, "M": m, "K": K, "N": N, "tile_bytes": TILE_BYTES,
+    kw = {"fmt": "BFP16", "rows": P.ROWT, "M": tokens, "K": K, "N": N, "tile_bytes": TILE_BYTES,
               "col_bytes": _col_bytes(rows_per_col, K), "passes": passes, "out_cols": out_cols, "kc": KC,
-              "tiles": P.ROWT, "nrows": 4}
+              "tiles": tiles, "nrows": 4, "c_l2": c_l2}
+    if m:
+        kw["m"] = m
     if gate:
         kw["gate"] = True
     if silu:
@@ -76,20 +101,32 @@ def _gemm(K: int, N: int, rows_per_col: int, passes: int, out_step: int, out_bas
     return GemmQOperator(**kw)
 
 
-def gemms(rows: int) -> dict[str, object]:
+def gemms(rows: int, *, chunk: int = 0) -> dict[str, object]:
     """The five projections' operators on ``rows`` token rows (the GEMMs' M; the norms' T is the chain's or the
     block's own): a row of tokens is independent of the others in every one of them, so a caller may pad the GEMMs'
-    M past its sequence (``moss_block``: whole token chunks), the padding's rows landing in the C objects' tail."""
-    m = rows
-    return {
-        "patch_embed": _gemm(P.PATCH_EMBED.k_padded, P.PATCH_EMBED.n_padded, P.PATCH_EMBED.n_per_col,
-                             DR.PASSES["patch_embed"], 64, 384, m=m),
-        "qkv": _gemm(P.QKV.k_padded, P.QKV.n_padded, P.QKV.n_per_col, DR.PASSES["qkv"], 64, 1152, m=m),
-        "o": _gemm(P.O_PROJ.k_padded, P.O_PROJ.n_padded, P.O_PROJ.n_per_col, DR.PASSES["o"], 64, 384, m=m, gate=True),
-        "gate_up": _gemm(P.GATE_UP.k_padded, P.DOWN.k_padded, P.GATE_UP.n_per_col, DR.PASSES["gate_up"], 32, 1024,
-                         m=m, silu=True, act="situ"),  # (N: the C's 8 192 output channels, the down's K)
-        "down": _gemm(P.DOWN.k_padded, P.DOWN.n_padded, P.DOWN.n_per_col, DR.PASSES["down"], 64, 384, m=m, gate=True),
+    M past its sequence (``moss_block``: whole token chunks), the padding's rows landing in the C objects' tail.
+    ``chunk``: a forced token chunk (``CHUNK_PLANS``: the tokens per core row and the pass widths it takes); 0 the
+    operator's own L1-chosen m (the default path)."""
+    plan = chunk_plan(chunk)
+    m = plan.get("m", 0)
+    tw = {"patch_embed": P.ROWT, "qkv": P.ROWT, "o": P.ROWT, "gate_up": P.ROWT, "down": P.ROWT}
+    tw.update(plan.get("tiles", {}))
+    cl = {name: 2 for name in tw}
+    cl.update(plan.get("c_l2", {}))
+    spec = {
+        "patch_embed": (P.PATCH_EMBED.k_padded, P.PATCH_EMBED.n_padded, P.PATCH_EMBED.n_per_col, 384, False, False),
+        "qkv": (P.QKV.k_padded, P.QKV.n_padded, P.QKV.n_per_col, 1152, False, False),
+        "o": (P.O_PROJ.k_padded, P.O_PROJ.n_padded, P.O_PROJ.n_per_col, 384, True, False),
+        "gate_up": (P.GATE_UP.k_padded, P.DOWN.k_padded, P.GATE_UP.n_per_col, 1024, False, True),
+        "down": (P.DOWN.k_padded, P.DOWN.n_padded, P.DOWN.n_per_col, 384, True, False),
     }
+    out: dict[str, object] = {}
+    for name, (K, N, npc, base, gate, silu) in spec.items():
+        n = tw[name] * P.ROWT
+        assert npc % n == 0, (name, npc, n)
+        out[name] = _gemm(K, N, npc, npc // n, (n // 2 if silu else n), base, tokens=rows, m=m, tiles=tw[name],
+                          c_l2=cl[name], gate=gate, silu=silu, act="situ" if silu else "silu")
+    return out
 
 
 def operators(tokens: int = TOKENS) -> dict[str, object]:

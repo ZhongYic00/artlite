@@ -60,6 +60,30 @@ def test_the_gemms_token_rows_are_whole_chunks() -> None:
     assert base.rows == 1088 and base.group["qkv"][0].geo.mc == 17
 
 
+def test_a_forced_token_chunk() -> None:
+    """A forced token chunk (`Block(chunk=)`, `moss_chain.CHUNK_PLANS`): the GEMMs' M is whole chunks of it, m the
+    largest whose A strip stays in the memtile, and every core's L1 layout is pinned; the default 256-row chunk (the
+    shipped path) is unchanged."""
+    assert MB.rows_padded(1088, 384) == 1152 and MB.rows_padded(4160, 448) == 4480
+    assert MB.rows_padded(4160, 512) == 4608
+    for chunk, tokens, rows, m, mc in ((384, 1088, 1152, 96, 3), (448, 4160, 4480, 112, 10)):
+        blk = MB.Block(tokens, build=False, chunk=chunk)
+        assert (blk.rows, blk.gemm_chunk, blk.tokens) == (rows, chunk, tokens)
+        for name in ("patch_embed", "qkv", "o", "gate_up", "down"):
+            op = blk.group[name][0]
+            assert (op.geo.m, op.geo.mc, op.geo.n) == (m, mc, 64), (name, op.geo.m, op.geo.mc, op.geo.n)
+            assert op.flow.a_res or name == "down", name  # (down's 8192-K strip never fits the 448 KB cap)
+            assert op._l1_bytes(op.geo, op.plan) <= 62 * 1024
+            assert op._l1_layout() is not None, name  # (every core's streams in their own bank regions)
+    # (512 rows: 9 reads, but qkv / o halve the pass width to keep their strips resident: the chunk-count floor)
+    blk = MB.Block(4160, build=False, chunk=512)
+    assert (blk.rows, blk.group["qkv"][0].geo.m, blk.group["qkv"][0].geo.mc, blk.group["qkv"][0].geo.n) == (4608, 128, 9, 32)
+    assert blk.group["qkv"][0].flow.a_res and blk.group["o"][0].flow.a_res
+    # (the default: the divisibility-chosen m 64, 5 reads at 1088)
+    base = MB.Block(1088, build=False)
+    assert base.gemm_chunk == 256 and base.rows == 1280 and base.group["qkv"][0].geo.mc == 5
+
+
 @pytest.mark.slow
 def test_the_block_one_dispatch_equals_the_chain() -> None:
     """The block's one dispatch against the chain's eight on the checkpoint's layer 0 (the gate is the block's own
