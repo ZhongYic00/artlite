@@ -29,6 +29,11 @@ MACs per image (decoder channels): 64 px 10 convs of 384 -> 54 G, 128 px 7 (6 + 
 4096 x 4096 x 384 = 26 G on the d-512 kernel (the 384 channels zero-padded to 512: the pad d-blocks' dot products and
 V^T's are zero, so the scores and the output are the same) -> about 0.5 T real, 1.0-1.1 T with the pads.
 
+The 1024 x 1024 image is the same decoder one level up (``CHAINS`` 1024: 128 / 256 / 512 / 1024 px): its convs are
+4 x the 512 image's MACs (about 2 T real, 4.7-5 T with the pads) and its mid attention runs over 16384 keys, 16 x
+(about 0.2 T real). Its 512 and 1024 levels' bands are quarter rows (``gb`` 8 / 16): the 512 image's half-row bands
+(the 384-channel up block 1's C tiles) would be 506.9 KB, past the memtile's 510 KB - 32 KB.
+
 The mid attention: the overlay's single-head d-512 attention (``core``'s attn512, role v; ``Attention512``) on the
 384 channels zero-padded to 512 — SD 1.x's mid attention verbatim, the queries' scale log2 e / sqrt 384.
 
@@ -38,7 +43,7 @@ The latents' image (``VImage`` 64 channels): the host writes the decoder's 32 ch
 composed with ``post_quant_conv`` (``latent_conv_in``, computed at every load). No scaling factor: FLUX.2's VAE has
 none (``config.json`` without ``scaling_factor``).
 
-The decode is one dispatch (``Decoder``): the pipeline's latents (1, 128, H / 16, W / 16) -> the image (1, 3, H, W).
+The decode is one dispatch (``Decoder``): the pipeline's latents (1, 128, H / 16, W / 16) -> the image (1, 3, H, W) of 512 or 1024 px (a level set the latents' size picks: 64 -> 512, 128 -> 1024).
 """
 
 from collections.abc import Callable
@@ -63,7 +68,17 @@ from artlite.vision.weights import Wt, computed, flat, take, values
 
 L64, L128, L256, L512 = (ImageLevel(64, 4, True), ImageLevel(128, 16, True), ImageLevel(256, 64, True),
                          ImageLevel(512, 128, True))
-LEVELS = {lv.H: lv for lv in (L64, L128, L256, L512)}
+# (The 1024 x 1024 decoder's levels are one step up (128 / 256 / 512 / 1024). Its 512 and 1024 levels' bands are quarter
+# rows (16 / 8 groups) rather than the 512 x 512 decoder's half rows: the 384-channel up block 1's C tiles at 512 (8
+# passes of 80 stored channels, 4 tiles a band) are 506,880 B, past the memtile's (510 KB - 32 KB) 489,472 B with any
+# input fill; the quarter row's 2 tiles are 253,440 B (and the upsampler's 192-channel input 124,416 B). At 1024 the
+# half row's 8 tiles exceed it too (327,680 B a C tile, plus the upsampler's 192-channel fill of 373,248 B); a quarter
+# row (16 groups, 4 tiles) is the 512 x 512 decoder's band (256 tokens).)
+L512Q = ImageLevel(512, 256, True)
+L1024 = ImageLevel(1024, 512, True)
+LEVELS = {**{lv.H: lv for lv in (L64, L128, L256, L512)}, 1024: L1024}
+CHAINS = {512: {lv.H: lv for lv in (L64, L128, L256, L512)},
+          1024: {lv.H: lv for lv in (L128, L256, L512Q, L1024)}}  # (a decoder's levels, by the image's px)
 APPLY_ROWS = (0, 1, 2, 3)
 EPS = 1e-6  # (the decoder's GroupNorm epsilon: resnet_eps / the mid attention's; diffusers' Decoder)
 SCALE = 1.0  # (no scaling factor: FLUX.2's VAE)
@@ -192,6 +207,18 @@ def kind(lv: ImageLevel) -> str:
     return "rc" if lv.Lg == 4 else "il" if lv.Lg == 8 else "wide"
 
 
+def gb(lv: ImageLevel) -> int:
+    """A wide level's band: its groups of a row (16: 512 px, 1024 px's quarter row; 8: 256 px)."""
+    assert kind(lv) == "wide" and lv.R * lv.Lg % lv.nb == 0, (lv.H, lv.nb)
+    return lv.R * lv.Lg // lv.nb
+
+
+def nrow(lv: ImageLevel) -> int:
+    """A wide level's bands of a row (2: half rows, 4: the 1024 px level's quarter ones)."""
+    assert lv.Lg % gb(lv) == 0, (lv.H, gb(lv))
+    return lv.Lg // gb(lv)
+
+
 def order(lv: ImageLevel) -> list[int]:
     """A row's groups in their storage order."""
     IL = _IL  # (the 64 x 64 level's groups' order: il is [g0 g1 | g2 g3] of a row's 8 groups)
@@ -268,13 +295,14 @@ class VImage:
                 rb = lv.R // lv.nb
                 drains = self._drain(t, ch, 0, rb * rp, 0, col + 4 * rb * b * rp, rb * rp, rb * rp)
             else:
-                r, h = divmod(b, 2)
-                g2 = lv.Lg // 2  # (a half row's groups)
+                nr, g2 = nrow(lv), gb(lv)
+                r, h = divmod(b, nr)
                 row = col + 4 * r * rp
                 drains = self._drain(t, ch, 0, g2 * 36, 0, row + 4 * 36 * (1 + h * g2), g2 * 36, g2 * 36)
-                edge = (0, lv.Lg + 1) if h == 0 else ((g2 - 1) * 36, 0)  # (group 0 -> the last position; the last group
-                # -> position 0)
-                drains += self._drain(t, ch, edge[0], 36, 0, row + 4 * 36 * edge[1], 36, 36)
+                if h == 0:  # (group 0 -> the row's last position)
+                    drains += self._drain(t, ch, 0, 36, 0, row + 4 * 36 * (lv.Lg + 1), 36, 36)
+                if h == nr - 1:  # (the band's last group -> the row's position 0)
+                    drains += self._drain(t, ch, (g2 - 1) * 36, 36, 0, row, 36, 36)
             cols[c] = ColOps(drains=drains)
         bd.defer(cols, release=[(t.addr, t.size or t.nbytes)])
 
@@ -300,22 +328,22 @@ class VImage:
                 for f in range(2):
                     row = col + 4 * (2 * b + f) * rp
                     for e in range(2):  # (t's groups in natural order: il positions a + 4 b of g = 2 a + b)
-                        for gb in range(2):
-                            drains += self._drain(t, ch, 36 * 4 * gb, 36, 36, row + 4 * 36 * (1 + 2 * gb + e), 36, 144,
+                        for a in range(2):
+                            drains += self._drain(t, ch, 36 * 4 * a, 36, 36, row + 4 * 36 * (1 + 2 * a + e), 36, 144,
                                                   nrun=4)
                     drains += self._drain(t, ch, 36 * _IL.index(7), 36, 0, row, 36, 36)  # (group 15 <- 7 at position 0)
                     drains += self._drain(t, ch, 0, 36, 0, row + 4 * 36 * (lv.Lg + 1), 36, 36)  # (group 0 at the end)
-            else:  # (a half row of Lg_src / 2 groups -> 2 rows' groups 2 g + e)
+            else:  # (a band of gb(src) groups -> 2 rows' groups 2 g + e)
                 assert kind(lv) == "wide" and lv.Lg == 2 * src.Lg
-                r, h = divmod(b, 2)
-                g2 = src.Lg // 2
+                ns, g2 = nrow(src), gb(src)
+                r, h = divmod(b, ns)
                 for f in range(2):
                     row = col + 4 * (2 * r + f) * rp
                     for e in range(2):
                         drains += self._drain(t, ch, 0, 36, 36, row + 4 * 36 * (1 + 2 * h * g2 + e), 36, 72, nrun=g2)
                     if h == 0:  # (group 0 <- the band's first at the last position)
                         drains += self._drain(t, ch, 0, 36, 0, row + 4 * 36 * (lv.Lg + 1), 36, 36)
-                    else:  # (the last group <- the band's last at position 0)
+                    if h == ns - 1:  # (the last group <- the band's last at position 0)
                         drains += self._drain(t, ch, (g2 - 1) * 36, 36, 0, row, 36, 36)
             cols[c] = ColOps(drains=drains)
         bd.defer(cols, release=[(t.addr, t.size or t.nbytes)])
@@ -353,7 +381,7 @@ class VImage:
         """Memtile bytes of a band's conv input of n channels (``rows``)."""
         lv = self.lv
         if kind(lv) == "wide":
-            return n // 8 * 3 * 2 * (lv.Lg // 2 + 4) * L.PANEL
+            return n // 8 * 3 * 2 * (gb(lv) + 4) * L.PANEL
         return n // 8 * (lv.R // lv.nb + 2) * self.rowp * L.PANEL
 
     def rows(self, bd: Builder, b: int, c0: int = 0, n: int | None = None) -> tuple[Tensor, dict, dict]:
@@ -361,10 +389,12 @@ class VImage:
         Lg / 2 + 4 positions); returns it with its Gemm keywords and its fills."""
         n, lv = n or self.C - c0, self.lv
         if kind(lv) == "wide":
-            r, h = divmod(b, 2)
-            npos = lv.Lg // 2 + 4
-            x, cols = self.fill(bd, r - 1, r + 2, h * lv.Lg // 2, npos, c0, n)
-            return x, {"Lg": 4, "rc": 3, "r0": 1, "wide": "fm" if h == 0 else "ml", "wpos": npos}, cols
+            nr, g2 = nrow(lv), gb(lv)
+            r, h = divmod(b, nr)
+            npos = g2 + 4  # (a band's window and its two halo groups)
+            x, cols = self.fill(bd, r - 1, r + 2, h * g2, npos, c0, n)
+            wide = "fm" if h == 0 else "ml" if h == nr - 1 else "mm"  # (the row's edges' lane-shifted neighbours)
+            return x, {"Lg": 4, "rc": 3, "r0": 1, "wide": wide, "wpos": npos}, cols
         rb = lv.R // lv.nb
         x, cols = self.fill(bd, rb * b - 1, rb * b + rb + 1, 0, self.rowp // 2, c0, n)
         if kind(lv) == "il":
@@ -609,10 +639,11 @@ def resnet(bd: Builder, w: dict, p: str, x: DTensor, *, cin: Chans, cout: Chans,
     return conv_layer(bd, p2, w[p + "conv2.weight"], w[p + "conv2.bias"], ch=cout, name=p + "conv2", res=sc)
 
 
-def upsample(bd: Builder, w: dict, p: str, x: DTensor, *, ch: Chans, name: str) -> DTensor:
-    """Nearest 2x of x into the next level, then the upsampler's conv: x's panels drained into the next level's VImage
-    with the duplication (``VImage.store_up``), the conv per band -> a DTensor with records for its norm."""
-    lv2 = LEVELS[2 * x.lv.H]
+def upsample(bd: Builder, w: dict, p: str, x: DTensor, *, ch: Chans, name: str, chain: dict) -> DTensor:
+    """Nearest 2x of x into the next level (``chain``: the decoder's levels), then the upsampler's conv: x's panels
+    drained into the next level's VImage with the duplication (``VImage.store_up``), the conv per band -> a DTensor with
+    records for its norm."""
+    lv2 = chain[2 * x.lv.H]
     img = VImage(ch.C, name + ".up", lv2)
     for band in range(x.lv.nb):
         xb = load(bd, x, band)
@@ -665,21 +696,23 @@ def unpack(latents_: np.ndarray, bn: dict) -> np.ndarray:
     return np.ascontiguousarray(z)
 
 
-OUTB = L512.ntile * 8 * 128  # (conv_out's bytes per band and column: [tile][row block][64] of output channels 0..7)
+def outb(lv: ImageLevel) -> int:
+    """conv_out's bytes per band and column ([tile][row block][64] of output channels 0..7)."""
+    return lv.ntile * 8 * 128
 
 
 def conv_out(bd: Builder, w: dict, x: DTensor, *, C: int, eps: float, name: str) -> None:
-    """conv_norm_out (GroupNorm + SiLU) and conv_out of the 512 level's x (the decoder's C channels): its 3 output
-    channels on every core row (one slice: Gemm tsplit 4), their first 8 channels' blocks drained into DDR image
-    ``name`` ([band][col][OUTB]: ``image``)."""
+    """conv_norm_out (GroupNorm + SiLU) and conv_out of x's level (the decoder's C channels): its 3 output channels on
+    every core row (one slice: Gemm tsplit 4), their first 8 channels' blocks drained into DDR image ``name``
+    ([band][col][outb]: ``image``)."""
     ch = chans(C)
     img = norm(bd, x, w["decoder.conv_norm_out.weight"], w["decoder.conv_norm_out.bias"], ch=ch, name=name + ".n", eps=eps)
     ch3 = chans(w["decoder.conv_out.weight"].shape[0])
     wo = take(w["decoder.conv_out.weight"], layout_model(96), 1)  # (columns: the 96-channel level's 128 channels)
     wp = ch3.pad(wo)  # (rows: 3 real of 80)
     bp = ch3.pad(w["decoder.conv_out.bias"])
-    lv, ct = x.lv, L.ct_bytes(64)
-    base = bd.ddr(name, lv.nb * COLS * OUTB)
+    lv, ct, ob = x.lv, L.ct_bytes(64), outb(x.lv)
+    base = bd.ddr(name, lv.nb * COLS * ob)
     bd.written(name)
     nxt = None
     for band in range(lv.nb):
@@ -691,16 +724,15 @@ def conv_out(bd: Builder, w: dict, x: DTensor, *, C: int, eps: float, name: str)
         nxt = prefetch(bd, lambda band=band: (*img.rows(bd, band + 1), alloc(bd, lv, ch3.P))) if band + 1 < lv.nb else None
         conv(bd, x, kw, wp, bp, ch=ch3, name=name + ".c", band=band, nb=lv.nb, out=cb, extra=nxt[2] if nxt else None)
         free(bd, x)
-        bd.defer({c: ColOps(drains=[MemTask([{"addr": cb.addr, "nwords": OUTB // 4, "dims": [(32, 1), (8, 320), (lv.ntile, ct // 4)]}],
-                                            ddr=(base + (band * COLS + c) * OUTB, OUTB, None))]) for c in range(COLS)},
+        bd.defer({c: ColOps(drains=[MemTask([{"addr": cb.addr, "nwords": ob // 4, "dims": [(32, 1), (8, 320), (lv.ntile, ct // 4)]}],
+                                            ddr=(base + (band * COLS + c) * ob, ob, None))]) for c in range(COLS)},
                  release=[(cb.addr, cb.size or cb.nbytes)])
     bd.op({}, {})
     bd.ddr_sync()
 
 
-def image(raw: np.ndarray, n: int = 3) -> np.ndarray:
-    """conv_out's output image ([band][col][OUTB]) -> (1, n, 512, 512)."""
-    lv = L512
+def image(raw: np.ndarray, lv: ImageLevel = L512, n: int = 3) -> np.ndarray:
+    """conv_out's output image ([band][col][outb]) -> (1, n, H, H) of the level ``lv``."""
     v = np.ascontiguousarray(raw).reshape(lv.nb, COLS, lv.ntile, 8, 8, 16).view(bfloat16)[..., :n]
     t = v.astype(np.float32).transpose(1, 0, 2, 3, 4, 5).reshape(COLS, lv.nb * lv.T, n)  # (col, band tile rb token, ch)
     return from_tokens(t, lv)
@@ -708,12 +740,14 @@ def image(raw: np.ndarray, n: int = 3) -> np.ndarray:
 
 def decoder(bd: Builder, w: dict, lat: VImage, *, scale: float, eps: float, name: str) -> None:
     """The decoder from the latents' image: conv_in, the mid block (resnet, attention, resnet), the up blocks (their
-    upsamplers), conv_norm_out and conv_out into DDR image ``name``."""
+    upsamplers), conv_norm_out and conv_out into DDR image ``name``; its levels by the image's px (``CHAINS``: 512, the
+    latents at 64; 1024, theirs at 128)."""
     h = conv_in(bd, w, lat, scale=scale, name="vae.conv_in")
     C = 384
     h = resnet(bd, w, "decoder.mid_block.resnets.0.", h, cin=chans(C), cout=chans(C), eps=eps, name="vae.mid0")
     h = mid_attention(bd, w, "decoder.mid_block.attentions.0.", h, eps=eps, name="vae.attn")
     h = resnet(bd, w, "decoder.mid_block.resnets.1.", h, cin=chans(C), cout=chans(C), eps=eps, name="vae.mid1")
+    chain = CHAINS[8 * lat.lv.H]
     for i in range(4):
         for j in range(3):
             p = f"decoder.up_blocks.{i}.resnets.{j}."
@@ -721,7 +755,8 @@ def decoder(bd: Builder, w: dict, lat: VImage, *, scale: float, eps: float, name
             h = resnet(bd, w, p, h, cin=chans(C), cout=chans(cout), eps=eps, name=f"vae.u{i}.{j}")
             C = cout
         if i < 3:
-            h = upsample(bd, w, f"decoder.up_blocks.{i}.upsamplers.0.", h, ch=chans(C), name=f"vae.u{i}.up")
+            h = upsample(bd, w, f"decoder.up_blocks.{i}.upsamplers.0.", h, ch=chans(C), name=f"vae.u{i}.up",
+                         chain=chain)
     conv_out(bd, w, h, C=C, eps=eps, name=name)
 
 
@@ -734,13 +769,17 @@ class Decoder:
         """program, lat: ``build``'s, or a ``state()``'s on a device whose images were restored (``VisionDevice.
         restore``); bd: the build's builder."""
         self.npu, self.program, self.lat, self.bn, self.bd = npu, program, lat, bn, bd
+        self.out = LEVELS[8 * lat.lv.H]  # (the image's level: 8 times the latents image's)
         self.tr: Transaction | None = None
 
     @classmethod
-    def build(cls, npu: VisionDevice, w: dict, *, bn: dict, scale: float = SCALE, eps: float = EPS) -> "Decoder":
-        """The decoder's program built over the weights ``w`` (diffusers names)."""
+    def build(cls, npu: VisionDevice, w: dict, *, bn: dict, scale: float = SCALE, eps: float = EPS,
+              height: int = 512) -> "Decoder":
+        """The decoder's program built over the weights ``w`` (diffusers names), for the image ``height`` px: its levels
+        run from its latents' image (height / 8) to ``height`` (``CHAINS``)."""
+        assert height // 8 in LEVELS and height // 8 * 8 == height, (height, sorted(LEVELS))
         bd = Builder(npu)
-        lat = VImage(CONV_IN_CH, "vae.lat", L64)
+        lat = VImage(CONV_IN_CH, "vae.lat", LEVELS[height // 8])
         lat.base(bd)
         decoder(bd, w, lat, scale=scale, eps=eps, name="vae.out")
         return cls(npu, program=Program.of(npu, bd), lat=lat, bn=bn, bd=bd)
@@ -754,7 +793,7 @@ class Decoder:
             self.tr = self.program.transaction(self.npu)
         self.npu.write(self.lat.name, image_bytes(self.lat, latents(unpack(x, self.bn))))
         self.npu.run(self.tr)
-        return image(self.npu.read("vae.out"))
+        return image(self.npu.read("vae.out"), self.out)
 
 
 GK = 16  # (keys of a d-512 attention's group: four B slots)
@@ -940,16 +979,35 @@ def weight_sources(directory: str) -> dict:
 
 class NpuVae:
     """MOSS-Image's VAE decoder of a ``vae`` directory on the NPU (one dispatch): the pipeline's latents (B, 128, H / 16,
-    W / 16) -> the images (B, 3, H, W) in [0, 1], one at a time (the design's levels are 512 px)."""
+    W / 16) -> the images (B, 3, H, W) in [0, 1], one at a time, at 512 px or 1024 px (the design's two level sets: the
+    decoder's image at H / 8, its levels up to H; built at the first decode from the latents' size, one size a
+    decoder: the device's images are the program's names)."""
 
-    def __init__(self, directory: str, npu: VisionDevice, *, state: dict | None = None):
-        if state is None:
-            w, bn = vae_weights(directory)
-            self.dec = Decoder.build(npu, w, bn=bn, scale=SCALE, eps=EPS)
-        else:  # (a restored device's)
+    def __init__(self, directory: str, npu: VisionDevice, *, state: dict | None = None,
+                 height: int | None = None):
+        """state: a restored decoder's (``Decoder.state``); height: the image's px (None: the first decode's latents,
+        H = 16 times their height)."""
+        self.directory, self.npu = directory, npu
+        self.height = height
+        self.dec: Decoder | None = None
+        if state is not None:  # (a restored device's)
             self.dec = Decoder(npu, **state)
+            self.height = 8 * self.dec.lat.lv.H
+        elif height is not None:
+            self._build(height)
+
+    def _build(self, height: int) -> None:
+        w, bn = vae_weights(self.directory)
+        self.dec = Decoder.build(self.npu, w, bn=bn, scale=SCALE, eps=EPS, height=height)
+        self.height = height
 
     def __call__(self, latents_: np.ndarray) -> np.ndarray:
+        height = latents_.shape[2] * 16
+        assert height in (512, 1024), latents_.shape
+        assert self.height in (None, height), (self.height, height, "one decoder a size: its images' names")
+        if self.dec is None:
+            self._build(height)
+        assert self.dec is not None
         out = np.concatenate([self.dec(latents_[i:i + 1]) for i in range(latents_.shape[0])])
         return (out * 0.5 + 0.5).clip(0, 1)
 
