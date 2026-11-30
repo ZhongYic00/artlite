@@ -37,6 +37,16 @@ The weights are one BO (the layer's image, `moss_image`), each GEMM's W argument
 bytes `moss_chain.load` copied into the per-ELF buffers). The gates and the norms' gamma / shift are the step's side
 buffer's rows; the attention's NW / CS / SEG are the chunk's, as ``moss_attn_chunk.ChunkAttention.run`` writes them.
 
+The five GEMMs' token rows are the sequence's padded to whole 256-row chunks (`rows_padded`: 1088 -> 1280, 4160 ->
+4352). A GEMM's weight stream is per token chunk (``gemm_q``: ``nrows`` 4 x m 64, the largest m the L1 plan takes),
+and the m chooser only takes an m that divides the prompt: at 1088 it falls to m = 16 (64-token chunks, 1088 = 17 x 64),
+so the layer's 127 MB of weights is read 17 times (2.23 GB). Whole 256-row chunks read it 5 times (0.65 GB at 1088; 17
+instead of 65 at 4160). The pad rows are all-zero A rows: their C lands past the sequence's rows and is dropped, and
+the norms, the attention and the adds keep the sequence's T, so the attention's chunk ceiling and the head's rows are
+unchanged. The padding costs the GEMMs' MAC work for those rows (192 rows of the 1280 at 1088, +17.6%) and nothing
+else; ``pad=False`` is the experiment's baseline (the m the divisibility chooses). The 3072-K GEMMs' A strips stay in
+the memtile at m 64 (108 KB); down's 8192-K strip does not (36 KB K-chunk objects, refetched per pass).
+
 The pipeline's walk (`moss_pipeline.ImagePipeline(block="m2")`) keeps the weights out of this module's own BO: every
 layer's image lies in the four segments' BOs (`moss_chain.Sharded`) and a layer's program addresses its byte offsets, so
 the swap is the next program's items (no host copy); the norms' gammas / shifts and the two gates are rows of a
@@ -71,6 +81,9 @@ TOKENS = MC.TOKENS
 D_MODEL = P.D_MODEL
 ARRAY = TOKENS * D_MODEL  # (bf16 of a token buffer: H1 / H3 / H5 -> 3 145 728 bytes)
 WEIGHT_BOS = ("qkv", "o", "gate_up", "down")  # (the segments whose W the layer BOs hold; the patch embed is one image)
+CHUNK = 4 * 64  # (a GEMM's token chunk: nrows 4 x m 64, the largest m the L1 plan takes; the weights stream once
+# a chunk, so the chunk is the weight-read granularity: 1088 tokens = 17 chunks of 64 at m 16 (the divisibility the m
+# chooser falls to), 5 chunks of 256 when the GEMMs' M is padded to whole chunks)
 
 _ADD = templating.JINJA_ENV.from_string(r"""
 extern "C"
@@ -146,11 +159,21 @@ class AddRowsOperator(ArtcOperator):
         return Program(NPU2(), rt, workers=workers).resolve_program()
 
 
-def operators(tokens: int = TOKENS) -> tuple[dict[str, list], CA.ChunkAttention]:
+def rows_padded(tokens: int) -> int:
+    """The GEMMs' token rows: ``tokens`` padded to whole ``CHUNK``-row chunks (the weight groups). The GEMMs' M is
+    the only thing that grows: a padded row is an all-zero A row of its own (the padding rows' C is dropped), and the
+    block's other operators keep ``tokens`` (the attention's chunk ceiling, the head's rows)."""
+    return -(-tokens // CHUNK) * CHUNK
+
+
+def operators(tokens: int = TOKENS, rows: int = 0) -> tuple[dict[str, list], CA.ChunkAttention]:
     """The block's operator objects, one entry each: the five GEMMs and the two norms (`moss_chain.operators`), the
     chunk attention's prep and its three heads' attentions (`moss_attn_chunk`), and the add (one object: three
-    items, one design)."""
+    items, one design). ``rows``: the GEMMs' M (`rows_padded`; default ``tokens``: one chunk-exact sequence)."""
     ops = MC.operators(tokens)
+    rows = rows or tokens
+    if rows != tokens:
+        ops.update(MC.gemms(rows))  # (the GEMMs' M: whole chunks; the norms' T stays the sequence's)
     attn = CA.ChunkAttention(tokens)
     return {
         "patch_embed": [ops["patch_embed"]],
@@ -173,14 +196,19 @@ class Block:
     NAME = "moss_block_paged"
 
     def __init__(self, tokens: int = TOKENS, *, model: dict | None = None,
-                 image: tuple[MI.MossImage, bytes] | None = None, seed: int = 11, build: bool = True) -> None:
+                 image: tuple[MI.MossImage, bytes] | None = None, seed: int = 11, build: bool = True,
+                 pad: bool = True) -> None:
         """``model``: the weights dict of `moss_chain` (default: the synthetic seed-11 model); ``image``: the (image,
-        bytes) pair (default: the synthetic model's pack)."""
+        bytes) pair (default: the synthetic model's pack). ``pad``: the GEMMs' M is `rows_padded(tokens)` (whole
+        token chunks: the weight reads once a chunk; default) or ``tokens`` (the divisibility-chosen m, the
+        experiment's baseline: same arithmetic, 17 chunks at 1088 instead of 5)."""
         self.tokens = tokens
-        self.array = tokens * D_MODEL  # (bf16 elements of a token buffer: H1 / H1b / H3 / H5 ...)
+        self.pad = pad
+        self.rows = rows_padded(tokens) if pad else tokens
+        self.array = tokens * D_MODEL  # (bf16 elements of a token buffer: H1b / H3 / H5 ...)
         self.model = MC.weights(seed) if model is None else model
         self.img, self.blob = MC.pack(self.model["w"]) if image is None else image
-        self.group, self.attn = operators(tokens)
+        self.group, self.attn = operators(tokens, self.rows)
         self.ops = [op for group in self.group.values() for op in group]
         self.lib = Library(self.NAME, self.ops)
         self.b: dict[str, object] = {}
@@ -228,18 +256,28 @@ class Block:
         b._raw.sync_from_device()
         return b._raw.map().view(bfloat16)[:b.numel()].copy()
 
+    def _zero_pad(self, name: str) -> None:
+        """Zero a padded buffer's tail (the rows past the sequence): a padded A row all zeros, the pads' C dropped."""
+        b, used = self.b[name], self.used[name]
+        if used < b.numel():
+            b._raw.map().view(np.uint8)[used * 2:] = 0
+            b._raw.sync_to_device()
+
     def bind(self) -> None:
         """Allocate the BOs and write the step's static contents: the layer's image, the two gates, the two norms'
         gamma / shift, the attention's NW / CS / SEG, the video embedder's bias (broadcast per token) and the
         model's latents — the same contents `moss_chain.Chain` puts into its per-ELF buffers."""
-        prep, *attns = self.group["attention"]
-        attn0 = attns[0]
-        qkv, o, gu, dn = (self.group[n][0] for n in ("qkv", "o", "gate_up", "down"))
-        self._buf("X", self.group["patch_embed"][0].get_arg_spec()[0].nbytes)
+        prep = self.group["attention"][0]
+        pe, qkv, o, gu, dn = (self.group[n][0] for n in ("patch_embed", "qkv", "o", "gate_up", "down"))
+        # (the five GEMMs' A / C buffers hold the GEMMs' M (`self.rows`: whole chunks); every other operator's
+        # buffers the sequence's `self.tokens` rows. A GEMM's C pad rows and its A pad rows are never read by
+        # anything but the padded rows' own arithmetic: they are dropped, the A pads zeroed once (`_zero_pad`).)
+        self._buf("X", pe.get_arg_spec()[0].nbytes)
         self._buf("IMG", len(self.blob))
-        for name in ("H1", "H1b", "BIAS", "H3o", "H3", "H5o", "H5"):
+        for name in ("H1b", "BIAS", "H3", "H5"):
             self._buf(name, self.array * 2)
-        self._buf("H2", self.group["norm1"][0].get_arg_spec()[3].nbytes)
+        self._buf("H1", pe.get_arg_spec()[2].nbytes)
+        self._buf("H2", qkv.get_arg_spec()[0].nbytes)
         self._buf("Q3", qkv.get_arg_spec()[2].nbytes)
         self._buf("QS", prep.get_arg_spec()[2].nbytes)
         self._buf("KV", prep.get_arg_spec()[3].nbytes)
@@ -247,13 +285,24 @@ class Block:
         self._buf("CS", prep.get_arg_spec()[1].nbytes)
         self.seg = self.group["attention"][1].set_seg((self.tokens,))
         self._buf("SEG", self.seg.size)
-        self._buf("A", attn0.get_arg_spec()[2].nbytes)
+        self._buf("A", o.get_arg_spec()[0].nbytes)
         self._buf("GATE_O", o.get_arg_spec()[3].nbytes)
         self._buf("GATE_D", dn.get_arg_spec()[3].nbytes)
         for name in ("G1", "T1", "G2", "T2"):
             self._buf(name, self.group["norm1"][0].get_arg_spec()[1].nbytes)
-        self._buf("H4", self.group["norm2"][0].get_arg_spec()[3].nbytes)
+        self._buf("H4", gu.get_arg_spec()[0].nbytes)
         self._buf("GU", gu.get_arg_spec()[2].nbytes)
+        self._buf("H3o", o.get_arg_spec()[2].nbytes)
+        self._buf("H5o", dn.get_arg_spec()[2].nbytes)
+        # (the sequence's own argument sizes: the GEMMs' buffers hold the padded rows, every other operator the
+        # sequence's; a buffer's used values are the sequence-sized operator's, the rest is pad)
+        seq = MC.operators(self.tokens)
+        spec = {"X": ("patch_embed", 0), "H1": ("patch_embed", 2), "H2": ("qkv", 0), "Q3": ("qkv", 2),
+                "A": ("o", 0), "H3o": ("o", 2), "H4": ("gate_up", 0), "GU": ("gate_up", 2), "H5o": ("down", 2)}
+        self.used = {name: (seq[n].get_arg_spec()[i].nbytes // 2 if name in spec else b.numel())
+                     for name, b in self.b.items() for n, i in [spec.get(name, (None, 0))]}
+        for name in ("X", "H1", "H2", "A", "H4"):
+            self._zero_pad(name)
         self.side = MC.side_buffer(self.model["mod"], self.model["w"]["n1"], self.model["w"]["n2"])
         for name in ("G1", "G2"):
             row = {"G1": 0, "G2": 3}[name]
@@ -329,7 +378,7 @@ class Block:
             self.lib.run(self.items_, bufs=raw)
             if k:
                 self.ms.append(time.perf_counter() - t0)
-        out = {name: self._read(name) for name in self.OUTPUTS}
+        out = {name: self._read(name)[:self.used[name]] for name in self.OUTPUTS}
         if timing:
             out["ms"] = float(np.median(self.ms) * 1e3)
         return out

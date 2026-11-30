@@ -43,6 +43,23 @@ def test_the_block_buffers_hold_the_chain_s_layout() -> None:
     assert blk.group["attention"][1].get_arg_spec()[2].nbytes == blk.group["o"][0].get_arg_spec()[0].nbytes
 
 
+def test_the_gemms_token_rows_are_whole_chunks() -> None:
+    """The GEMMs run `rows_padded` token rows (whole 256-row chunks: 1088 -> 1280, 5 weight reads); the sequence's
+    operators stay at its T (the attention's ceiling), and `pad=False` is the divisibility-chosen baseline."""
+    assert MB.rows_padded(1088) == 1280 and MB.rows_padded(4160) == 4352
+    blk = MB.Block(1088, build=False)
+    assert blk.rows == 1280 and blk.tokens == 1088
+    for name in ("patch_embed", "qkv", "o", "gate_up", "down"):
+        op = blk.group[name][0]
+        assert (op.geo.m, op.geo.mc) == (64, 5), (name, op.geo.m, op.geo.mc)
+    # (the GEMMs' A / C are the padded rows; the norms' output and the attention's T are the sequence's)
+    assert blk.group["qkv"][0].get_arg_spec()[0].nbytes == 1280 * P.D_MODEL * 9 // 8
+    assert blk.group["norm1"][0].get_arg_spec()[3].nbytes == 1088 * P.D_MODEL * 9 // 8
+    assert blk.group["attention"][1].get_arg_spec()[2].nbytes == 1088 * P.D_MODEL * 9 // 8
+    base = MB.Block(1088, build=False, pad=False)
+    assert base.rows == 1088 and base.group["qkv"][0].geo.mc == 17
+
+
 @pytest.mark.slow
 def test_the_block_one_dispatch_equals_the_chain() -> None:
     """The block's one dispatch against the chain's eight on the checkpoint's layer 0 (the gate is the block's own

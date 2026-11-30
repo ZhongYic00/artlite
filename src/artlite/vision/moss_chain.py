@@ -75,10 +75,11 @@ def _gemm(K: int, N: int, rows_per_col: int, passes: int, out_step: int, out_bas
     return GemmQOperator(**kw)
 
 
-def operators(tokens: int = TOKENS) -> dict[str, object]:
-    """The seven segments' operators (the projections' geometry is `moss_plan`'s, verified by `moss_image`); ``tokens``
-    the chain's token rows (the GEMMs' M and the norms' T)."""
-    m = tokens
+def gemms(rows: int) -> dict[str, object]:
+    """The five projections' operators on ``rows`` token rows (the GEMMs' M; the norms' T is the chain's or the
+    block's own): a row of tokens is independent of the others in every one of them, so a caller may pad the GEMMs'
+    M past its sequence (``moss_block``: whole token chunks), the padding's rows landing in the C objects' tail."""
+    m = rows
     return {
         "patch_embed": _gemm(P.PATCH_EMBED.k_padded, P.PATCH_EMBED.n_padded, P.PATCH_EMBED.n_per_col,
                              DR.PASSES["patch_embed"], 64, 384, m=m),
@@ -87,6 +88,14 @@ def operators(tokens: int = TOKENS) -> dict[str, object]:
         "gate_up": _gemm(P.GATE_UP.k_padded, P.DOWN.k_padded, P.GATE_UP.n_per_col, DR.PASSES["gate_up"], 32, 1024,
                          m=m, silu=True, act="situ"),  # (N: the C's 8 192 output channels, the down's K)
         "down": _gemm(P.DOWN.k_padded, P.DOWN.n_padded, P.DOWN.n_per_col, DR.PASSES["down"], 64, 384, m=m, gate=True),
+    }
+
+
+def operators(tokens: int = TOKENS) -> dict[str, object]:
+    """The seven segments' operators (the projections' geometry is `moss_plan`'s, verified by `moss_image`); ``tokens``
+    the chain's token rows (the GEMMs' M and the norms' T)."""
+    return {
+        **gemms(tokens),
         "norm1": PrefillNormOperator(T=tokens, add=False, E=P.D_MODEL, eps=EPS, cols=8, shift=True),
         "norm2": PrefillNormOperator(T=tokens, add=False, E=P.D_MODEL, eps=EPS, cols=8, shift=True),
     }
