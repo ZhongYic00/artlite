@@ -124,7 +124,7 @@ class ImagePipeline:
     def __init__(self, path: str, *, height: int = 512, width: int = 512, steps: int = STEPS,
                  guidance: float = GUIDANCE, skip_layers: tuple[int, ...] = SKIP_LAYERS, text_pad: int = 64,
                  timestep: float = 0.5, preload: bool = True, vae: str = "cpu", vae_dir: str | None = None,
-                 block: str = "chain", npu: object | None = None, chunk: int = MB.CHUNK) -> None:
+                 block: str = "chain", npu: object | None = None, chunk: int = MB.CHUNK, qb: int | None = None) -> None:
         """``text_pad``: the text rows the joint sequence carries (a 64-row multiple, the attention's cache group); a
         longer prompt needs a rebuild. ``preload``: every layer's bytes in the weight segments' BOs (5.35 GB,
         `moss_weights.PackedWeights`: packed in a background thread, or read from its blob, while this constructor's
@@ -134,7 +134,9 @@ class ImagePipeline:
         ``vae``: "cpu" (the latents are decoded out of process, the reference) or "npu" (``load_vae`` / ``decode``).
         ``npu``: a device the decoder runs on instead of the pipeline's own (tests restore one). ``chunk``: the m2
         Block's GEMM token chunk (``moss_block.Block``; ``moss_chain.CHUNK_PLANS``: 448 for a 1024 x 1024 frame's
-        4 160 rows, 384 for 512 x 512's 1 088; the default ``moss_block.CHUNK`` 256 is the shipped path)."""
+        4 160 rows, 384 for 512 x 512's 1 088; the default ``moss_block.CHUNK`` 256 is the shipped path). ``qb``: the
+        block's attention row blocks per head and pass (``moss_block.Block(qb)``: 4, 128-query passes; None: the
+        multi-part chunk's own, 2 for a single part)."""
         self.path = path
         self.height, self.width = height, width
         self.video = ST.image_tokens(height, width)
@@ -166,7 +168,7 @@ class ImagePipeline:
         image = (MI.MossImage(), None) if self.weights is not None else MW.pack_layer(path, 0)
         if block in ("m2", "cfg"):
             self.m2 = MB.Block(self.tokens, model=self.model, image=image, parts=self.parts,
-                               branches=2 if self.merged else 1, chunk=chunk)
+                               branches=2 if self.merged else 1, chunk=chunk, qb=qb)
             if self.weights is not None:
                 self.m2.preload_sharded(path, weights=self.weights)
         else:

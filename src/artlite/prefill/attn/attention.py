@@ -32,7 +32,7 @@ from ...operators.l1_layout import pin_l1_buffers
 from ...operators.util import Attr, mask64, regions
 
 # scratchpad parameters
-from .layout import OS, STACK, l1_layout, two_copies, workspace_regions
+from .layout import L1_LIMIT, OS, STACK, core_bytes, l1_layout, two_copies, workspace_regions
 from .mode import AttnMode, Kind, swa_groups
 from .ring import MT_BYTES, mt_bytes, ring_memtiles
 from .shape import P_FG, P_FH, P_FO, P_FQ, P_G0, P_HK, P_IF, P_IFQ, P_IFR, P_INO, P_P8, P_SW, Shape
@@ -83,7 +83,7 @@ class AttnOperator(ArtcOperator):
                  bcast: bool = True, causal: bool = True, part: int = 0, wrap: int = 0, ink: bool = False,
                  keys: int = 0,
                  qs_heads: int = 0, qs_head: int = 0, kv_heads: int = 0, kv_head0: int = 0, kv_head_step: int = 1,
-                 a_heads: int = 0, a_head0: int = 0, a_head_step: int = 0):
+                 a_heads: int = 0, a_head0: int = 0, a_head_step: int = 0, qb: int = 0):
         """``ablate`` (timing experiments): kernel bodies compiled out ("qk", "soft", "pv": wrong results); "ev_<region>"
         (qk, soft, pv, raise, chunk: grp to the second pv) marks a region with event0 / event1 and the sequence programs the
         cores' performance counters (``CTRL``; "memstall": memory instead of lock stalls in counter 1). ``window``: the
@@ -110,14 +110,20 @@ class AttnOperator(ArtcOperator):
         if ink:  # (``prefill.attn.ink``'s shape: 3 heads and a zero row block, hi + lo Q and K, single P; no sinks or gates)
             assert s.qh == 4 and s.qp == 2 and s.kp == 2 and s.pp == 1 and s.per == 1 and not (s.gate or s.sink)
             assert not (window or ring) and causal
-        self.qb, self.cr = s.blocks
+        self.qb, self.cr = (s.blocks if not qb else (qb, 4))
+        if qb:  # (a wider pass: the cores' L1 must hold it, and only the non-causal design's keys are data)
+            assert core_bytes(s, qb, 4) <= L1_LIMIT, (qb, core_bytes(s, qb, 4), "a pass of the cores' L1")
         self.pq = 32 * self.qb  # queries per pass
         self.m = s.pg // self.pq  # passes per cache group
+        if not causal and self.m < 1:  # (non-causal: a pass may span cache groups -- every pass streams the whole
+            self.m = 1  #  prompt's, and the pass's own record (P_P8) only picks the masks' diagonal, unused here)
         self.sub = sub or T
         assert T % s.pg == 0 and T // self.pq <= 64 and s.rg % self.cr == 0 and self.m >= 1
         assert self.qb * s.qh % 2 == 0 and T % self.sub == 0 and self.sub % self.pq == 0, "row blocks in pairs"
         assert 4 * self.qb * s.qh % 4 == 0  # (a pass's Q units: whole B objects of 4)
-        assert self.pq <= 72, "a pass's segment starts in its object's first 72 values (stream B's walk)"
+        # (a pass's segment starts: the object's first 72 values where the four cores' runs fit them, else a 72-value
+        # block a core: it must fit one)
+        assert self.pq <= 72 or (not causal and 8 * self.qb <= 72), (self.pq, "the SEG object's walks")
         self.T, self.shape, self.kv_bytes, self.kv_pad, self.ablate = T, s, kv_bytes, kv_pad, tuple(ablate)
         self.part, self.wrap = part, wrap
         self.keys = keys or T
@@ -228,9 +234,11 @@ class AttnOperator(ArtcOperator):
         tri, tril = mask64(lambda q, j: j > q), mask64(lambda q, j: j <= q - self.swa % 8)
         w = self.workspace()
         cur = f" + {OS} * AW(int32_t, {w['st']})[15]" if self.oc == 2 else ""
+        wide = self.nc and self.pq > 72  # (SEG: a core's rows in a 72-value block of their own)
         return _ATTN.render(p=p, w=Attr(w), ND=s.nd, QB=self.qb, QH=s.qh, RB=self.qb * s.qh, CR=self.cr,
                             OC=self.oc, OS=OS, CUR=cur, c=ACC_C,
                             KP=s.kp, QP=s.qp, PP=s.pp, M=self.m, QUNIT=s.qunit, tri=f"{tri:016X}", ablate=self.ablate,
+                            SEG_LOF=72 if wide else 8 * self.qb, SEG_HI=288,
                             WIN=self.win, RG=s.rg, RING=self.ring, R=self.win + 1, GQ=s.rg // self.cr,
                             HBC=self.ring * s.rg // self.cr, SWA=self.swa > 0, WR=self.swa // 8,
                             WG=self.iwg if self.ink else self.wg, tril=f"{tril:016X}", GATE=s.gate, NC=self.nc,
@@ -311,15 +319,25 @@ class AttnOperator(ArtcOperator):
         """The SEG argument's bytes (uint8) of a non-causal prompt of n = sets[-1] tokens, a state and questions after it
         (``sets``: bounds S, e1, .., en, as ``NpuModel.outputs`` takes them) -> per pass its rows' lo (values 0 ..) and
         hi (values 72 ..: stream B's walk puts them 288 bf16 into the unit) as int16: the state's rows and the padding's
-        0, n; question k's e(k-1), ek."""
+        0, n; question k's e(k-1), ek. A pass of at most 72 queries keeps its rows' lo in the argument's first 72 values
+        and hi from value 72 (stream B's walk puts them 288 of the core's unit); a wider one (the non-causal design's
+        128) puts each core's 32 rows in a 72-value block of its own -- the read unit's blocks lie 72 apart, the walk's
+        source blocks 576: lo at 576 r, hi at 72 + 576 r (the core reads its unit's 72 r and 288 + 72 r, ``seg``)."""
         assert self.nc and len(sets) >= 1 and sets[0] >= 1 and list(sets) == sorted(sets) and sets[-1] <= self.keys, sets
         n = sets[-1]
         lo, hi = np.zeros(self.T, np.int16), np.full(self.T, n, np.int16)
         for a, b in itertools.pairwise(sets):
             lo[a:b], hi[a:b] = a, b
         out = np.zeros((self.n_pass, self.shape.unit), np.int16)
-        out[:, :self.pq] = lo.reshape(self.n_pass, self.pq)
-        out[:, 72:72 + self.pq] = hi.reshape(self.n_pass, self.pq)
+        if self.pq <= 72:
+            out[:, :self.pq] = lo.reshape(self.n_pass, self.pq)
+            out[:, 72:72 + self.pq] = hi.reshape(self.n_pass, self.pq)
+        else:
+            q = 8 * self.qb  # (a core's rows, one 72-value block of the unit each: the walk's source 576 r / 72 + 576 r)
+            l, h = (x.reshape(self.n_pass, 4, q) for x in (lo, hi))
+            for r in range(4):
+                out[:, 576 * r:576 * r + q] = l[:, r]
+                out[:, 72 + 576 * r:72 + 576 * r + q] = h[:, r]
         return out.view(np.uint8).reshape(-1)
 
     def set_params(self, sets: tuple[int, ...]) -> dict[str, int]:

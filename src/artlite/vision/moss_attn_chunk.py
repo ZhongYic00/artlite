@@ -1,6 +1,8 @@
 """The DiT block's attention in the prefill form (`prefill.attn`): the chunk's 512 tokens, all of it one dispatch.
 
-The block's attention is MHA-24 over its chunk: head_dim 128, 64 rotated pairs, every row every key (non-causal). The
+The block's attention is MHA-24 over its chunk: head_dim 128, 64 rotated pairs, every row every key (non-causal).
+A chunk that runs as parts (past a design's 2048 rows: the 1024 x 1024 frame) takes 128-query passes (``QB4``: qb 4 of
+``AttnOperator``, L1 49 024 B of a core), half the passes and so half the cache bytes of the 64-query designs. The
 decode form (`moss_attn.BlockAttention`) runs it as 4-row passes of the decode design: 128 passes, the chunk's cache
 (K / V records) read once per pass. Here the prefill overlay's operators run it as 64-query passes of the chunk's cache:
 one `PrepOperator` builds the chunk's K / V records and the Q panels, three `AttnOperator`s (one per head of a column)
@@ -12,7 +14,8 @@ the column's 3 KV heads are the cache's heads 3 c .. (MHA: head 3 c + k of the c
 object (`Shape.a_bytes`) is 64 positions of one head: a K object of 8 records (8 positions each) of the ND = 16
 d-blocks' single bfp16 panels, 9 216 B, and the V object likewise (a group of 64 positions = 2 objects, 18 432 B);
 the chunk is 8 groups, so a head's cache is 147 456 B and the array's 24 heads 3.5 MB. The attention's passes:
-`pq` = 32 qb = 64 queries (qb 2 from L1: 30 272 B of a core) over the four cores of a design, `m` = pg / pq = 1 pass
+`pq` = 32 qb = 64 queries (qb 2 from L1: 30 272 B of a core; the multi-part chunk's 128, ``QB4``) over the four cores
+of a design, `m` = pg / pq = 1 pass
 per cache group, 8 passes per design. Each design's one column carries head 3 c + k: its Q units are the prep's
 head k of each token group (`qs_heads` 3, `qs_head` k), its KV heads the cache's `kv_head0` k + c `kv_head_step` 3,
 its A panels head `a_head0` k + c `a_head_step` 3 of the o GEMM's 24-head row.
@@ -82,6 +85,8 @@ def cs_rows(angles: np.ndarray) -> np.ndarray:
     return np.concatenate([c, s], 1).astype(np.float32)
 
 
+QB4 = 4  # (the attentions' row blocks per head and pass where L1 holds four (49 024 B): 128-query passes, the chunk's
+# cache streamed once per 128 rows -- half of the 64-query designs' bytes; the non-causal design's, ``AttnOperator(qb)``)
 PREP_TOKENS = 2048  # (a part's rows: the prep's G fill issues 3 chained BDs a 512-token task and 4 more, a shim
 # tile's 16; a 2112-row prep refuses to compile -- "Too many simultaneously active buffer descriptors on tile (0,0)")
 
@@ -134,7 +139,12 @@ class ChunkAttention:
     part's parameter names, one dispatch the second's shim BDs cannot hold); the CFG path at 512 x 512 (``parts`` 1)
     keeps both branches' preps in one piece (one design, one configuration)."""
 
-    def __init__(self, tokens: int = TOKENS, *, parts: tuple[int, ...] | None = None, branches: int = 1) -> None:
+    def __init__(self, tokens: int = TOKENS, *, parts: tuple[int, ...] | None = None, branches: int = 1,
+                 qb: int | None = None) -> None:
+        """``qb``: the attentions' row blocks per head and pass (``AttnOperator(qb)``): ``QB4`` (4, 128-query passes)
+        where a chunk runs as parts (past a design's 2048 rows: the 1024 x 1024 frame) and the part holds 128 rows, the
+        L1 fitting it; 0 or 2, the legacy 64-query passes (a single-part chunk's, the 512 x 512 frame's: bit-identical
+        to the earlier designs). None: ``QB4`` for a multi-part chunk, else the shape's own."""
         s, s1 = shape(), attn_shape()
         assert branches >= 1 and tokens % branches == 0, (tokens, branches)
         self.branches, self.chunk = branches, tokens // branches  # (a branch's rows: the chunk its designs see)
@@ -145,13 +155,15 @@ class ChunkAttention:
         self.bases = self.prep_bases = tuple(itertools.accumulate((0, *self.parts[:-1])))  # (each part's first row)
         self.groups = self.chunk // s.pg
         self.passes = self.chunk // PG  # (64 queries a pass)
+        self.qb = QB4 if qb is None and len(self.parts) > 1 else (qb or 0)
         self.kv_bytes = self.groups * s.group  # (one head's cache)
         self.preps = [PA.PrepOperator(T=p, shape=s, layout=layout(), kv_bytes=self.kv_bytes,
                                       cs_positions=self.chunk, norm=True, eps=EPS, part=k)
                       for k, p in enumerate(self.parts)]
         self.attns = [[PA.AttnOperator(T=p, shape=s1, kv_bytes=self.kv_bytes, causal=False, keys=self.chunk,
                                        qs_heads=HPC, qs_head=h, kv_heads=HEADS, kv_head0=h, kv_head_step=HPC,
-                                       a_heads=HEADS, a_head0=h, a_head_step=HPC) for h in range(HPC)]
+                                       a_heads=HEADS, a_head0=h, a_head_step=HPC,
+                                       qb=self.qb if p >= 32 * self.qb else 0) for h in range(HPC)]
                       for p in self.parts]
         self.prep = self.preps[0]  # (the chunk's; the parts' shared shapes)
         self.n_a = sum(part[0].n_a for part in self.attns)  # (a branch's A: each design's argument its rows' head row)
