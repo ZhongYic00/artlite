@@ -181,6 +181,9 @@ CACHE_DIR = _declare(
     "CACHE_DIR", "path", "~/.cache/artlite", "the build cache",
     _home_path(".cache", "artlite"), read="import",
     why="the cache's root is a module constant (``cache.ROOT``)")
+MOSS_PACK_CACHE = _declare(
+    "MOSS_PACK_CACHE", "flag", ON, "cache the MOSS-Image DiT's packed weights on disk (``common/moss-image``: a later "
+    "load reads the 5.35 GB blob instead of packing the checkpoint)", _off_when_zero)
 CACHE_GC = _declare(
     "CACHE_GC", "string", "auto",
     "the build cache's automatic cleaning, after a process that built something, once a day: ``auto`` "

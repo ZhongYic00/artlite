@@ -75,6 +75,7 @@ from . import moss_attn_chunk as CA
 from . import moss_chain as MC
 from . import moss_image as MI
 from . import moss_plan as P
+from . import moss_weights as MW
 
 TOKENS = MC.TOKENS
 D_MODEL = P.D_MODEL
@@ -200,7 +201,7 @@ class Block:
         self.chunk = tokens // branches  # (one branch's rows: the attention's item size)
         self.array = tokens * D_MODEL  # (bf16 elements of a token buffer: H1 / H1b / H3 / H5 ...)
         self.model = MC.weights(seed) if model is None else model
-        self.img, self.blob = MC.pack(self.model["w"]) if image is None else image
+        self.img, self.blob = MC.pack(self.model["w"]) if image is None else image  # (blob None: ``preload_sharded``)
         self.group, self.attn = operators(tokens, parts=parts, branches=branches)
         self.ops = [op for group in self.group.values() for op in group]
         self.cs_step = self.attn.n_cs * 2  # (a branch's cos / sin rows, bytes: ``set_chunk``'s write range per branch)
@@ -221,8 +222,9 @@ class Block:
 
     @classmethod
     def from_checkpoint(cls, path: str, layer: int = 0, timestep: float = 0.5, tokens: int = TOKENS) -> Block:
-        """The block on the checkpoint's real layer weights (``moss_chain.real_weights`` / ``moss_image.from_file``)."""
-        return cls(tokens, model=MC.real_weights(path, layer, timestep), image=MI.from_file(path, layer))
+        """The block on the checkpoint's real layer weights (``moss_chain.real_weights`` and
+        ``moss_weights.pack_layer``: `moss_image.from_file`'s bytes by the native packer)."""
+        return cls(tokens, model=MC.real_weights(path, layer, timestep), image=MW.pack_layer(path, layer))
 
     # ---- the host BOs
 
@@ -257,7 +259,7 @@ class Block:
         model's latents — the same contents `moss_chain.Chain` puts into its per-ELF buffers."""
         qkv, o, gu, dn = (self.group[n][0] for n in ("qkv", "o", "gate_up", "down"))
         self._buf("X", self.group["patch_embed"][0].get_arg_spec()[0].nbytes)
-        self._buf("IMG", len(self.blob))
+        self._buf("IMG", self.img.size)
         for name in ("H1", "H1b", "BIAS", "H3o", "H3", "H5o", "H5"):
             self._buf(name, self.array * 2)
         self._buf("H2", self.group["norm1"][0].get_arg_spec()[3].nbytes)
@@ -280,7 +282,8 @@ class Block:
             self._write("T" + name[1:], self.side[row, :D_MODEL])
         self._write("GATE_O", MC.gate_arg(o, self.side[2, :D_MODEL]))
         self._write("GATE_D", MC.gate_arg(dn, self.side[5, :D_MODEL]))
-        self._write("IMG", np.frombuffer(self.blob, np.uint8))
+        if self.blob is not None:  # (else `preload_sharded` writes the patch embed's region alone)
+            self._write("IMG", np.frombuffer(self.blob, np.uint8))
         bias = self.model.get("bias")
         self._write("BIAS", np.zeros(self.array) if bias is None else
                     np.tile(np.asarray(bias, np.float32), (self.tokens, 1)))
@@ -336,6 +339,7 @@ class Block:
         """One dispatch of the whole block: ``x`` the patch embed's A panels (default the model's latents). Returns
         the device's buffers (``H1`` .. ``H5``) and, with ``timing``, the dispatch's ms (median after a warm-up)."""
         x = (self.x if self.x is not None else self.latents(self.tokens)) if x is None else x
+        self.wait()
         if self.items_ is None:
             self.items_ = self.lib.items(self.runlist(), self.b)
         self.lib.set_params(self.attn.params(self.chunk))
@@ -358,7 +362,7 @@ class Block:
     def set_layer(self, layer: int, path: str) -> None:
         """Swap a layer's four projections' image bytes and its two norms' gammas / the two gates (the patch embed is
         the model's shared video embedder: it stays)."""
-        img, blob = MI.from_file(path, layer)
+        img, blob = MW.pack_layer(path, layer)
         for name in ("qkv", "o", "gate_up", "down"):
             dst, size = self.img.at(name)
             self.b["IMG"]._raw.map()[dst:dst + size] = np.frombuffer(blob, np.uint8, size, img.at(name)[0])
@@ -379,10 +383,20 @@ class Block:
 
     # ---- the pipeline's walk: every layer preloaded, one dispatch a layer, no host traffic between layers
 
-    def preload_sharded(self, path: str, layers: int = P.LAYERS) -> MC.Sharded:
+    def preload_sharded(self, path: str, layers: int = P.LAYERS, *, weights: MC.Sharded | None = None) -> MC.Sharded:
         """Every layer's image into the four weight segments' BOs (`moss_chain.Sharded`; the patch embed is the model's
-        one shared image, in ``IMG``) and the layer programs on them (`use_sharded`)."""
-        return self.use_sharded(MC.Sharded(path, self.img, layers))
+        one shared image, in ``IMG``) and the layer programs on them (`use_sharded`). ``weights``: a pack already
+        running (the pipeline's; its pack overlaps this block's build), whose patch embed is written here."""
+        pre = self.use_sharded(weights if weights is not None else MC.Sharded(path, self.img, layers))
+        at = self.img.at("patch_embed")[0]
+        self._write("IMG", pre.patch, raw=True, at=at)
+        return pre
+
+    def wait(self) -> None:
+        """Until the weights are where the layer programs address them (``preload_sharded``: the pack's thread). A
+        dispatch calls it."""
+        if self.pre is not None:
+            self.pre.wait()
 
     def use_sharded(self, pre: MC.Sharded) -> MC.Sharded:
         """The layer programs on a `moss_chain.Sharded` (every layer's per-head gammas into the layers' rows of the NW
@@ -522,6 +536,7 @@ class Block:
 
     def run_layer(self, layer: int, *, timing: bool = False) -> None:
         """One layer's dispatch (its weights' addresses, nothing written by the host before it): the dispatch's ms."""
+        self.wait()
         t0 = time.perf_counter()
         splits = [2 + i for i in self.attn.splits]  # (its items start after norm1 and qkv)
         self.lib.run(self.layer_items[layer], splits=splits, bufs=self.refs)

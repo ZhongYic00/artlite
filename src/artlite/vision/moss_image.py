@@ -27,7 +27,6 @@ the text projection's and the per-step modulation's: `CHECKPOINT_TABLE` below):
 - ``layers.L.proj.ffn_down.weight`` (3072, 8192) -> ``L.down`` (the image's N 3072, K 8 192).
 """
 
-import json
 import os
 from collections.abc import Iterable
 
@@ -38,7 +37,15 @@ from . import moss_plan as P
 from .weights.algebra import Wt
 from .weights.files import safetensors as read_safetensors
 
-CHECKPOINT_INDEX = "diffusion_pytorch_model.safetensors.index.json"  # (the DiT's sharded checkpoint's index)
+GGUF_ARCH = "moss_image"  # (the checkpoint's virtual GGUF architecture: ``hf_model.open_weights``)
+GGUF_RENAME = ("layers.", "blk.")  # (the checkpoint's block tensors' GGUF names: ``layers.L.x`` -> ``blk.L.x``)
+
+
+def gguf_name(name: str) -> str:
+    """A checkpoint tensor's GGUF name in the DiT's virtual GGUF file (``GGUF_RENAME``: the block tensors' prefix;
+    every other tensor keeps its name)."""
+    return name.replace(*GGUF_RENAME, 1)
+
 
 # (every checkpoint tensor -> where it goes: the block image takes the six weight tensors per layer and the patch
 # embed; the rest are the head's, the text projection's, the modulation's, and the per-head / per-norm gammas, whose
@@ -85,6 +92,11 @@ class MossImage:
             self.regions[p.name] = (off, size)
             off = _align(off + size)
         self.size = off
+
+    @property
+    def nbytes(self) -> int:
+        """The image's bytes (``size``: the packer's buffer and ``overlay.WeightBuffer``'s size)."""
+        return self.size
 
     def at(self, name: str) -> tuple[int, int]:
         return self.regions[name]
@@ -141,35 +153,42 @@ def model_bytes() -> int:
 
 # ---- the checkpoint (the model's bf16 shards) ------------------------------------------------------------------------
 
+_CHECKPOINTS: dict[str, object] = {}
+
+
+def open_checkpoint(path: str) -> object:
+    """The DiT's checkpoint directory as its virtual GGUF file (``hf_model.open_weights``: architecture
+    ``moss_image``), opened once per process and directory: the images' packer reads the tensors, and the runtime-side
+    reads (``checkpoint_tensors``) take theirs, from the same memory maps."""
+    from ..hf_model import open_weights  # (the checkpoint's adapter: imported where a DiT is opened, not by `artlite`)
+
+    root = os.path.expanduser(path)
+    if not os.path.isdir(root):
+        raise FileNotFoundError(root)
+    gguf = _CHECKPOINTS.get(root)
+    if gguf is None:
+        gguf = _CHECKPOINTS[root] = open_weights(root)
+        if gguf.arch != GGUF_ARCH:
+            raise ValueError(f"{root}: architecture {gguf.arch!r}, not {GGUF_ARCH!r} (an exported MOSS-Image transformer?)")
+    return gguf
+
+
 def checkpoint_tensors(path: str, names: Iterable[str]) -> dict[str, np.ndarray]:
     """The named tensors of a MOSS-Image DiT checkpoint as float32 arrays (a bf16 tensor's bit pattern to fp32: exact,
     no rounding). ``path``: the exported transformer directory (its ``diffusion_pytorch_model.safetensors.index.json``
-    names the shards), or one ``.safetensors`` file. Only the shards holding the named tensors are opened (the index's
-    weight map), and each tensor is read in place from its shard's memory map."""
+    names the shards; the tensors come from ``open_checkpoint``'s memory maps), or one ``.safetensors`` file. Only the
+    shards holding the named tensors are opened, and each tensor is read in place."""
     names = tuple(dict.fromkeys(names))
     root = os.path.expanduser(path)
     if os.path.isdir(root):
-        index_path = os.path.join(root, CHECKPOINT_INDEX)
-        if not os.path.isfile(index_path):
-            raise FileNotFoundError(f"{root}: no {CHECKPOINT_INDEX} (the exported transformer directory?)")
-        with open(index_path) as f:
-            weight_map = json.load(f)["weight_map"]
-        groups: dict[str, list[str]] = {}
-        for name in names:
-            if name not in weight_map:
-                raise KeyError(f"{root}: no tensor {name!r} in the index")
-            groups.setdefault(weight_map[name], []).append(name)
-        tensors: dict[str, Wt | np.ndarray] = {}
-        for shard, group in groups.items():
-            shard_path = os.path.join(root, shard)
-            if not os.path.isfile(shard_path):
-                hint = " (its download is unfinished)" if os.path.isfile(shard_path + ".incomplete") else ""
-                raise FileNotFoundError(f"{shard_path}: missing{hint}")
-            tensors.update(read_safetensors(shard_path, tuple(group)))
-    else:
-        if not os.path.isfile(root):
-            raise FileNotFoundError(root)
-        tensors = read_safetensors(root, names)  # (one file: every name lives in it)
+        gguf = open_checkpoint(root)
+        missing = [n for n in names if gguf_name(n) not in gguf.tensor_info]
+        if missing:
+            raise KeyError(f"{root}: no tensor {missing[0]!r} in the checkpoint")
+        return {name: np.asarray(gguf.hf_f32(name), np.float32) for name in names}
+    if not os.path.isfile(root):
+        raise FileNotFoundError(root)
+    tensors = read_safetensors(root, names)  # (one file: every name lives in it)
     out: dict[str, np.ndarray] = {}
     for name in names:
         if name not in tensors:
@@ -213,6 +232,13 @@ def block_weights(path: str, layer: int = 0) -> dict[str, np.ndarray]:
         "gate_up": gate_up,
         "down": one(prefix + "ffn_down.weight", (d, f)),
     }
+
+
+def layer_norms(path: str, layer: int) -> dict[str, np.ndarray]:
+    """A layer's four gammas (the two block norms' and the q / k per-head ones): `set_layer`'s runtime swap."""
+    prefix = f"layers.{layer}."
+    names = tuple(prefix + n for n in ("norm1.weight", "norm2.weight", "q_norm.weight", "k_norm.weight"))
+    return checkpoint_tensors(path, names)
 
 
 def from_file(path: str, layer: int = 0) -> tuple[MossImage, bytes]:

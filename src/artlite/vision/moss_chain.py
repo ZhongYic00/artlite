@@ -19,8 +19,8 @@ shapes packed by `moss_image.MossImage.pack` — the model's byte layout, so the
 model's. The gate up's image interleaves the model's gate and up rows in 8-row blocks ([8 gate | 8 up] a SiLU group's
 tile pair): `gate_up_weights` builds that, `deinterleave` maps the GEMM's 2 F output rows back to the model's halves.
 
-The real weights are the same image (`moss_image.from_file`): `real_weights` reads a layer's five projections, its
-two norms' gammas, its *distinct* q / k per-head gammas (the checkpoint's `q_norm` and `k_norm` differ, and the
+The real weights are the same image (``moss_weights``: the checkpoint's tensors packed by the native packer):
+`real_weights` reads a layer's five projections, its two norms' gammas, its *distinct* q / k per-head gammas (the checkpoint's `q_norm` and `k_norm` differ, and the
 prefill prep's NW object carries both as its [q | k] halves), the video embedder's one bias and the step's modulation
 (the checkpoint's time MLP -> `shared_block_modulation`). The bias is the host's: the block's GEMMs have none (the
 official model's four `proj` Linears are bias-free), while `video_embedder` is a Linear *with* one — its add is one
@@ -45,6 +45,7 @@ from . import moss_attn_chunk as Ca
 from . import moss_driver as DR
 from . import moss_image as MI
 from . import moss_plan as P
+from . import moss_weights as MW
 
 TOKENS = 512  # (the chain's tokens: the compile tests' M, a multiple of nrows * 16)
 KC = P.KC
@@ -243,6 +244,21 @@ def head_modulation(path: str, timestep: float = 0.5) -> np.ndarray:
                    t["video_head_modulation.bias"]).reshape(2, P.D_MODEL)
 
 
+def runtime_weights(path: str, layer: int = 0, timestep: float = 0.5) -> dict:
+    """A layer's runtime-side weights as `real_weights`' dict without the projections: the two norm gammas, its distinct
+    q / k per-head gammas, the video embedder's bias, and the step's modulation. The image is a segment BO's
+    (``moss_weights``), so the chain's `w` carries no matrices."""
+    if not 0 <= layer < P.LAYERS:
+        raise ValueError(f"layer {layer} out of [0, P.LAYERS)")
+    prefix = f"layers.{layer}."
+    names = (prefix + "norm1.weight", prefix + "norm2.weight", prefix + "q_norm.weight", prefix + "k_norm.weight",
+             "video_embedder.bias")
+    st = MI.checkpoint_tensors(path, names)
+    w = {"n1": st[prefix + "norm1.weight"], "n2": st[prefix + "norm2.weight"],
+         "qkn": st[prefix + "q_norm.weight"], "knn": st[prefix + "k_norm.weight"]}
+    return {"w": w, "mod": step_modulation(path, timestep), "bias": st["video_embedder.bias"]}
+
+
 def real_weights(path: str, layer: int = 0, timestep: float = 0.5) -> dict:
     """A layer's real weights as `weights`' dict: the five projections (`moss_image.block_weights`), the block's two
     norm gammas, its distinct q / k per-head gammas, the video embedder's bias, and the step's modulation."""
@@ -260,9 +276,7 @@ def real_weights(path: str, layer: int = 0, timestep: float = 0.5) -> dict:
 
 def layer_norms(path: str, layer: int) -> dict[str, np.ndarray]:
     """A layer's four gammas (the two block norms' and the q / k per-head ones): `set_layer`'s runtime swap."""
-    prefix = f"layers.{layer}."
-    names = tuple(prefix + n for n in ("norm1.weight", "norm2.weight", "q_norm.weight", "k_norm.weight"))
-    return MI.checkpoint_tensors(path, names)
+    return MI.layer_norms(path, layer)
 
 
 def side_buffer(mod: np.ndarray, gamma1: np.ndarray, gamma2: np.ndarray) -> np.ndarray:
@@ -300,69 +314,56 @@ def values(panel: np.ndarray, cols: int, tokens: int = TOKENS) -> np.ndarray:
 
 # ---- the chain ------------------------------------------------------------------------------------------------------
 
+class _LayerView:
+    """A layer's regions in the whole-model image: a `MossImage`'s ``at`` for that layer's bytes, and the image's own
+    offsets the chain's `load` slices (`moss_weights.ModelImage`'s layer-major layout)."""
+
+    def __init__(self, layout: dict[str, tuple[int, int]], layer: int) -> None:
+        self.layout, self.layer = layout, layer
+
+    def at(self, name: str) -> tuple[int, int]:
+        """The layer's region, or the whole model's shared patch embed."""
+        return self.layout["patch_embed"] if name == "patch_embed" else self.layout[f"L{self.layer}.{name}"]
+
+
 class Blobs:
-    """Every layer's packed image and its four gammas in host memory (5.5 GB): the 42-block walk's swap is a copy into
-    the chain's W buffers (no checkpoint read, no repack)."""
+    """Every layer's packed image and its four gammas in host memory (5.35 GB): the 42-block walk's swap is a copy into
+    the chain's W buffers (no checkpoint read, no repack). The image is one host BO, packed by the native packer in
+    ``WeightBuffer``'s thread (`moss_weights.ModelImage`: the whole model's image, layer-major), and `layer` cuts it."""
 
     def __init__(self, path: str, layers: int = P.LAYERS) -> None:
-        self.path = path
-        self.images = [MI.from_file(path, layer) for layer in range(layers)]
-        self.gammas = [layer_norms(path, layer) for layer in range(layers)]
+        from ..overlay import WeightBuffer
 
-    def layer(self, layer: int) -> tuple[MI.MossImage, bytes, dict[str, np.ndarray]]:
-        return (*self.images[layer], self.gammas[layer])
+        self.path, self.layers = path, layers
+        self.cp = MW.Checkpoint(path)
+        self.weights = WeightBuffer(MW.ModelImage(self.cp, layers))
+        self.gammas = [layer_norms(path, layer) for layer in range(layers)]
+        self.layout = MI.model_regions()
+        self._blob: np.ndarray | None = None
+
+    def wait(self) -> None:
+        """Until the image is packed."""
+        self.weights.wait()
+        if self._blob is None:
+            self._blob = self.weights.buffer()[1].map()
+
+    def layer(self, layer: int) -> tuple[_LayerView, np.ndarray, dict[str, np.ndarray]]:
+        self.wait()
+        assert self._blob is not None
+        return _LayerView(self.layout, layer), self._blob, self.gammas[layer]
 
     @property
     def bytes(self) -> int:
-        """The packed images' bytes (5.5 GB for the model's 42 layers)."""
-        return sum(len(blob) for _, blob in self.images)
+        """The packed image's bytes (5.35 GB for the model's 42 layers)."""
+        return self.weights.image.nbytes
 
 
-class Sharded:
+class Sharded(MW.PackedWeights):
     """Every layer's weight bytes in the weight segments' BOs: one BO per segment (the gate up's two, 21 layers each,
     keep every BO and every layer's offset inside the AIE's 32-bit windows), a layer's image at ``layer * size``.
 
     ``at`` gives the (BO, byte offset) a segment addresses; the chain's `load_layer` re-points it. The BOs are the
     weights' only copy: `preload` writes the checkpoint's packed regions into them and drops the host blobs."""
-
-    SHARDS = (("qkv", 1), ("o", 1), ("gate_up", 2), ("down", 1))
-
-    def __init__(self, path: str, image: MI.MossImage, layers: int = P.LAYERS) -> None:
-        import artlite
-
-        self.path, self.layers = path, layers
-        self.sizes = {name: image.at(name)[1] for name in WEIGHT_SEGMENTS}
-        self.per = {name: -(-layers // n) for name, n in self.SHARDS}
-        dev = artlite.Device()
-        self.bos = {name: [dev.alloc_user_buffer(self.per[name] * self.sizes[name]) for _ in range(n)]
-                    for name, n in self.SHARDS}
-        self.gammas: list[dict[str, np.ndarray]] = []
-        for layer in range(layers):
-            _, blob = MI.from_file(path, layer)
-            self.gammas.append(layer_norms(path, layer))
-            for name in WEIGHT_SEGMENTS:
-                bo, off = self.at(name, layer)
-                r_off, r_size = image.at(name)
-                bo.map()[off:off + r_size] = np.frombuffer(blob, np.uint8, r_size, r_off)
-        for name in WEIGHT_SEGMENTS:
-            for bo in self.bos[name]:
-                bo.sync_to_device()
-
-    def at(self, name: str, layer: int) -> tuple[object, int]:
-        """The (BO, byte offset) of a layer's segment: its BO's layer slot."""
-        per = self.per[name]
-        return self.bos[name][layer // per], (layer % per) * self.sizes[name]
-
-    @property
-    def bytes(self) -> int:
-        """The BOs' bytes (5.5 GB for the model's 42 layers)."""
-        return sum(self.per[name] * self.sizes[name] * n for name, n in self.SHARDS)
-
-    def table(self) -> list[tuple[str, int, int, int]]:
-        """(segment, BO bytes, layers per BO, the largest layer offset): the block table a paging runtime's context
-        switch wants."""
-        return [(name, self.per[name] * self.sizes[name], self.per[name], (self.per[name] - 1) * self.sizes[name])
-                for name, n in self.SHARDS for _ in range(n)]
 
 
 class Chain:
@@ -374,7 +375,9 @@ class Chain:
     def __init__(self, tokens: int = TOKENS, seed: int = 11, attention: str = "decode", *, model: dict | None = None,
                  image: tuple[MI.MossImage, bytes] | None = None) -> None:
         """``model``: the weights dict (the default is `weights(seed)`'s synthetic); ``image``: the (image, bytes)
-        pair (the default is the synthetic model's pack; `from_checkpoint` passes the real one)."""
+        pair (the default is the synthetic model's pack; `from_checkpoint` passes the real one). ``blob`` empty (None):
+        its four segments' W wait for `preload_sharded` (the pipeline: the checkpoint's image packs meanwhile), and
+        only the patch embed is written here."""
         self.tokens = tokens
         self.model = weights(seed) if model is None else model
         self.img, self.blob = pack(self.model["w"]) if image is None else image
@@ -382,7 +385,8 @@ class Chain:
         self.fused = fused(tokens)
         parallel_compile.compile_all(list(self.fused.values()))
         self.img.verify()
-        load(self.fused, self.img, self.blob)
+        if self.blob is not None:
+            load(self.fused, self.img, self.blob)
         self._side()
         self.x = x_panels(self.model["x128"]) if "x128" in self.model else None
         assert attention in ("decode", "chunk"), attention
@@ -405,8 +409,9 @@ class Chain:
     def from_checkpoint(cls, path: str, layer: int = 0, attention: str = "chunk", *,
                         timestep: float = 0.5) -> "Chain":
         """The chain on the checkpoint's real weights (default layer 0 and the chunk attention): `real_weights`'
-        model (`timestep`'s modulation) and `moss_image.from_file`'s image."""
-        return cls(attention=attention, model=real_weights(path, layer, timestep), image=MI.from_file(path, layer))
+        model (`timestep`'s modulation) and the layer's image (``moss_weights.pack_layer``: `moss_image.from_file`'s
+        bytes by the native packer)."""
+        return cls(attention=attention, model=real_weights(path, layer, timestep), image=MW.pack_layer(path, layer))
 
     def set_layer(self, layer: int, path: str | None = None) -> None:
         """A layer's weights into the chain's buffers (the 42-block walk's swap): its four projections' image (the
@@ -416,20 +421,35 @@ class Chain:
         self.load_layer(layer, path)
 
     def preload(self, path: str, layers: int = P.LAYERS) -> Blobs:
-        """Every layer's packed image and gammas in host memory: the walk's swap is then `load_layer`'s copy."""
+        """Every layer's packed image and gammas in host memory: the walk's swap is then `load_layer`'s copy (the image
+        packs in ``WeightBuffer``'s thread; the first dispatch waits, `wait`)."""
         self.blobs = Blobs(path, layers)
         return self.blobs
 
-    def preload_sharded(self, path: str, layers: int = P.LAYERS) -> "Sharded":
+    def preload_sharded(self, path: str, layers: int = P.LAYERS, *, weights: "Sharded | None" = None) -> "Sharded":
         """Every layer's image into the segment BOs and the four weight segments re-pointed at them: the walk's swap is
-        then `load_layer`'s re-addressing (the checkpoint is read once)."""
-        self.sharded_pre = Sharded(path, self.img, layers)
+        then `load_layer`'s re-addressing (the checkpoint is read once). ``weights``: a `moss_weights.PackedWeights`
+        packing already (the pipeline's: its pack overlaps this chain's build); the patch embed's W is written
+        meanwhile."""
+        self.sharded_pre = weights if weights is not None else Sharded(path, self.img, layers)
         self.sharded = sharded(self.tokens, self.img, {name: self.sharded_pre.at(name, 0) for name in WEIGHT_SEGMENTS},
                                self.ops)
         parallel_compile.compile_all(list(self.sharded.values()))
         self.fused.update(self.sharded)
+        _, size = self.img.at("patch_embed")
+        dst = self.fused["patch_embed"].get_buffer("W")
+        assert dst.size * 2 == size, (dst.size, size)
+        dst[:] = np.frombuffer(self.sharded_pre.patch, np.uint8, size, 0).view(mlbf)
         self.load_layer(0)
         return self.sharded_pre
+
+    def wait(self) -> None:
+        """Until the weights are where the segments address them (``preload_sharded``: the pack's thread;
+        ``preload``: the image's). A dispatch calls it."""
+        if self.sharded_pre is not None:
+            self.sharded_pre.wait()
+        if self.blobs is not None:
+            self.blobs.wait()
 
     def load_layer(self, layer: int, path: str | None = None) -> None:
         """A layer's weights and gammas in place: the segment BOs re-addressed (`preload_sharded`: the BDs, µs), the
@@ -455,7 +475,7 @@ class Chain:
                 return
             if path is None:
                 raise ValueError("a layer's weights: preload the checkpoint first or give its path")
-            img, blob = MI.from_file(path, layer)
+            img, blob = MW.pack_layer(path, layer)
             load(self.fused, img, blob, names=("qkv", "o", "gate_up", "down"))
             st = layer_norms(path, layer)
         prefix = f"layers.{layer}."
@@ -497,6 +517,7 @@ class Chain:
         """Write the segment's host inputs, sync, dispatch, read back — and (while recording) its ms: ``step`` (the
         hand-off + the dispatch + the read-back), ``dispatch`` (the ELF call alone, its inputs synced)."""
         f = self.fused[name]
+        self.wait()
         t0 = time.perf_counter()
         for buf, a in (inputs or {}).items():
             f.get_buffer(buf)[:] = np.asarray(a, mlbf).reshape(-1)

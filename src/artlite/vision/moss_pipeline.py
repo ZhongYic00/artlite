@@ -7,8 +7,9 @@ branch's block 22 skipped (two forwards a step), the initial noise fp32, the Eul
 Here the pass is `Chain`'s: the video rows (the patch embed's C, the video embedder's bias added) and the text rows
 (`moss_stream.TextProjection`) are one token stream of ``T`` rows, the attention one chunk over all of it with the
 branch's real rows as ``valid`` (the text padded to a 64-row multiple, whose rows are masked keys and dropped
-outputs); every layer's weights go into the chain's W buffers before its pass (`Chain.preload`'s bytes), the step's
-modulation into its side buffer. The head reads the video rows only.
+outputs); every layer's weights are a byte offset of the weight segments' BOs (`Chain.preload_sharded`: the
+chain's four weight segments re-point at each layer; `moss_weights` packs and caches them), the step's modulation into
+its side buffer. The head reads the video rows only.
 
 The DiT's path is a switch: ``block="chain"`` (the default) is `Chain`'s seven segments and the attention host-dispatched
 per layer; ``block="m2"`` is `moss_block.Block`'s one dispatch a layer, the stream and the intermediate buffers staying on
@@ -49,6 +50,7 @@ from . import moss_chain as MC
 from . import moss_image as MI
 from . import moss_plan as P
 from . import moss_stream as ST
+from . import moss_weights as MW
 
 Progress = Callable[[int, dict[str, float]], None]  # (a sampling step's index and the timings so far)
 
@@ -124,8 +126,9 @@ class ImagePipeline:
                  timestep: float = 0.5, preload: bool = True, vae: str = "cpu", vae_dir: str | None = None,
                  block: str = "chain", npu: object | None = None) -> None:
         """``text_pad``: the text rows the joint sequence carries (a 64-row multiple, the attention's cache group); a
-        longer prompt needs a rebuild. ``preload``: every layer's bytes (``block="chain"``: in host memory, 5.5 GB;
-        ``block="m2"``: in the weight segments' BOs, 5.35 GB; ``block="cfg"``: the same). ``block``: the DiT's path:
+        longer prompt needs a rebuild. ``preload``: every layer's bytes in the weight segments' BOs (5.35 GB,
+        `moss_weights.PackedWeights`: packed in a background thread, or read from its blob, while this constructor's
+        other loads run; ``block="cfg"``: the same). ``block``: the DiT's path:
         "chain" (the seven segments' host-dispatched chain, the default), "m2" (``moss_block``'s one dispatch a layer)
         or "cfg" (the two CFG branches in **one** chunk of ``2 * branch`` rows, one forward: ``forward_cfg``).
         ``vae``: "cpu" (the latents are decoded out of process, the reference) or "npu" (``load_vae`` / ``decode``).
@@ -149,23 +152,27 @@ class ImagePipeline:
         self.vae_dir = vae_dir or VAE_DIR
         self.npu = npu  # (the VAE's VisionDevice: made at the first ``load_vae`` unless given)
         self._decoder = None  # (models.moss.vae.NpuVae)
-        self.model = MC.real_weights(path, 0, timestep)
+        # (the DiT's image into the weight segments' BOs from construction: its pack -- or the blob's read -- runs while
+        # this constructor loads the runtime-side weights, the text projection and the head, and the chain compiles)
+        self.weights = MW.PackedWeights(path) if preload else None
+        self.model = MC.runtime_weights(path, 0, timestep)
         self.text = ST.TextProjection(path)
         self.head = ST.Head(path)
         self.m2 = None  # (``moss_block.Block`` when block="m2" or block="cfg")
         self.chain = None  # (``moss_chain.Chain`` when block="chain")
+        # (``preload``: the chain's W wait for the segment BOs; else layer 0's image, the caller's `load_layer` swaps)
+        image = (MI.MossImage(), None) if self.weights is not None else MW.pack_layer(path, 0)
         if block in ("m2", "cfg"):
-            self.m2 = MB.Block(self.tokens, model=self.model, image=MI.from_file(path, 0), parts=self.parts,
+            self.m2 = MB.Block(self.tokens, model=self.model, image=image, parts=self.parts,
                                branches=2 if self.merged else 1)
-            if preload:
-                self.m2.preload_sharded(path)
+            if self.weights is not None:
+                self.m2.preload_sharded(path, weights=self.weights)
         else:
             assert self.tokens <= CA.PREP_TOKENS, (  # (the chain's attention is one chunk, one dispatch)
                 self.tokens, "block='chain': the chunk attention's one-dispatch path holds 2048 rows; 'm2' does more")
-            self.chain = MC.Chain(self.tokens, attention="chunk", model=self.model,
-                                  image=MI.from_file(path, 0))
-            if preload:
-                self.chain.preload(path)
+            self.chain = MC.Chain(self.tokens, attention="chunk", model=self.model, image=image)
+            if self.weights is not None:
+                self.chain.preload_sharded(path, weights=self.weights)
         self.timings: dict[str, float] = {}
         self._last_ms = 0.0  # (the m2 forward's wall ms)
         self._last_layers = 0.0  # (its layers' dispatches' sum)
@@ -366,15 +373,20 @@ class ImagePipeline:
         return float(sum(steps) * 1e3)
 
     def preload_bytes(self) -> int:
-        """Every layer's bytes as the pipeline holds them (host memory: chain; the weight segments' BOs: m2, whose
-        ``Sharded.bytes`` is their sum)."""
+        """Every layer's bytes as the pipeline holds them (the weight segments' BOs: `Sharded`'s sum)."""
         if self.m2 is not None:
             return self.m2.pre.bytes if self.m2.pre is not None else 0
-        return self.chain.blobs.bytes if self.chain.blobs is not None else 0
+        if self.chain is not None:
+            if self.chain.sharded_pre is not None:
+                return self.chain.sharded_pre.bytes
+            return self.chain.blobs.bytes if self.chain.blobs is not None else 0
+        return 0
 
     def release_dit(self) -> None:
         """Drop the DiT after its latents: its 5 GiB of weights and the 1024 VAE's 7.8 GiB of DDR images do not both fit
-        one process' memory at 1024 px (the sampling's timings stay in ``timings``; nothing of the DiT is used after)."""
+        one process' memory at 1024 px (the sampling's timings stay in ``timings``; nothing of the DiT is used after).
+        The weights' BOs go with the pack (`weights`), which the chain / block alone would keep pinned."""
         self.m2 = self.chain = None
+        self.weights = None
         self.model = None
         gc.collect()
