@@ -1,5 +1,6 @@
-"""The DiT block as **one** device program: the seven segments and the chunk attention, and the three host steps the
-chain does between them (the video embedder's bias and the two residuals), in one library ELF
+"""The DiT block as **one** device program: the seven segments and the chunk attention, and the host steps the chain
+does between them (the video embedder's bias and the down's residual as plain bf16 adds; the o's residual is norm 2's
+own add, ``PrefillNormOperator(add=True)``: one item, its sum and the norm), in one library ELF
 (``operators.fused.Library``) and one dispatch.
 
 The chain (`moss_chain.Chain`) runs eight ELFs (`patch_embed`, `norm1`, `qkv`, the chunk attention, `o`, `norm2`,
@@ -27,11 +28,13 @@ Buffer map (bytes; the layout the chain's own buffers have, `moss_chain.fused`; 
 | 4 | attn prep | Q3, CS, NW -> QS, KV |
 | 5-7 | attn 0..2 | QS, KV -> A (1 769 472, panels) |
 | 8 | o | A, GATE_O -> H3o (3 145 728) |
-| 9 | add | H3o + H1b -> H3 |
-| 10 | norm2 | H3, G2, T2 -> H4 (1 769 472, panels) |
-| 11 | gate_up | H4 -> GU (4 718 592, bfp16 panels) |
-| 12 | down | GU, GATE_D -> H5o (3 145 728) |
-| 13 | add | H5o + H3 -> H5 |
+| 9 | norm2 (add + norm) | H3o + H1b -> H3, H4 (1 769 472, panels) |
+| 10 | gate_up | H4 -> GU (4 718 592, bfp16 panels) |
+| 11 | down | GU, GATE_D -> H5o (3 145 728) |
+| 12 | add | H5o + H3 -> H5 |
+
+Thirteen items (the o's residual add is norm 2's: `PrefillNormOperator(add=True)` writes the sum H3 the down's
+residual reads, so the layer walk is eleven items).
 
 The weights are one BO (the layer's image, `moss_image`), each GEMM's W argument a slice of it at its region (the same
 bytes `moss_chain.load` copied into the per-ELF buffers). The gates and the norms' gamma / shift are the step's side
@@ -58,6 +61,12 @@ and the head's rows are unchanged. The padding costs the GEMMs' MAC work for tho
 3072-K GEMMs' A strips stay in the memtile at m 64 (108 KB); down's 8192-K strip does not (36 KB K-chunk objects,
 refetched per pass).
 
+``chunk`` (`moss_chain.CHUNK_PLANS`) forces a larger token chunk: 384 (m 96, 3 reads at 1088's 1152 rows, 11 at 4160's
+4224) or 448 (m 112, 10 reads at 4480 rows: the measured best at 1024 x 1024), each keeping every GEMM's pass width
+at n 64 and its A strip resident (the memtile's 448 KB cap and the next to it B / C objects bound m: 448 at n 64;
+512 needs n 32 for qkv / o and leaves the gate up's L1 layout to aiecc). The chunk is the weight stream's
+granularity, not a rounding: the weights are read once a chunk (the layer's 127.4 MB x chunks).
+
 The pipeline's walk (`moss_pipeline.ImagePipeline(block="m2")`) keeps the weights out of this module's own BO: every
 layer's image lies in the four segments' BOs (`moss_chain.Sharded`) and a layer's program addresses its byte offsets, so
 the swap is the next program's items (no host copy); the norms' gammas / shifts and the two gates are rows of a
@@ -82,6 +91,7 @@ from ..operators import templating
 from ..operators.base import ArgSpec, ArtcOperator
 from ..operators.design import COLS, linear_tap
 from ..operators.fused import Library
+from ..prefill.norm.prefill_norm import PrefillNormOperator
 from . import adaln
 from . import moss_attn_chunk as CA
 from . import moss_chain as MC
@@ -171,15 +181,16 @@ class AddRowsOperator(ArtcOperator):
         return Program(NPU2(), rt, workers=workers).resolve_program()
 
 
-def rows_padded(tokens: int) -> int:
-    """The GEMMs' token rows: ``tokens`` padded to whole ``CHUNK``-row chunks (the weight groups). The GEMMs' M is
-    the only thing that grows: a padded row is an all-zero A row of its own (the padding rows' C is dropped), and the
-    block's other operators keep ``tokens`` (the attention's chunk ceiling, the head's rows)."""
-    return -(-tokens // CHUNK) * CHUNK
+def rows_padded(tokens: int, chunk: int = CHUNK) -> int:
+    """The GEMMs' token rows: ``tokens`` padded to whole ``chunk``-row chunks (the weight groups; default ``CHUNK``,
+    the 256-row chunk, or a forced one, ``moss_chain.CHUNK_PLANS``). The GEMMs' M is the only thing that grows: a
+    padded row is an all-zero A row of its own (the padding rows' C is dropped), and the block's other operators keep
+    ``tokens`` (the attention's chunk ceiling, the head's rows)."""
+    return -(-tokens // chunk) * chunk
 
 
 def operators(tokens: int = TOKENS, *, rows: int = 0, parts: tuple[int, ...] | None = None,
-              branches: int = 1) -> tuple[dict[str, list], CA.ChunkAttention]:
+              branches: int = 1, chunk: int = CHUNK) -> tuple[dict[str, list], CA.ChunkAttention]:
     """The block's operator objects, one entry each: the five GEMMs and the two norms (`moss_chain.operators`), the
     chunk attention's preps and its heads' attentions (`moss_attn_chunk`: one prep and three attentions up to 2048
     rows, else ``parts``' preps and attentions), and the add (one object: three items, one design). ``rows``: the
@@ -188,9 +199,13 @@ def operators(tokens: int = TOKENS, *, rows: int = 0, parts: tuple[int, ...] | N
     attention's items one set a branch of the same designs (``ChunkAttention(branches=)``)."""
     assert tokens % branches == 0 and branches >= 1, (tokens, branches)
     ops = MC.operators(tokens)
+    # (norm 2 fused with the o's residual add: PrefillNormOperator(add=True) writes the sum (H3, the last add's
+    # operand) and the norm's panels (H4); its bf16 add is one rounding of the fp32 sum, bit for bit
+    # AddRowsOperator's -- ``tests/prefill/test_norm.py::test_prefill_norm_add_shift``)
+    ops["norm2"] = PrefillNormOperator(T=tokens, add=True, E=P.D_MODEL, eps=MC.EPS, cols=8, shift=True)
     rows = rows or tokens
     if rows != tokens:
-        ops.update(MC.gemms(rows))  # (the GEMMs' M: whole chunks; the norms' T stays the sequence's)
+        ops.update(MC.gemms(rows, chunk=chunk))  # (the GEMMs' M: whole chunks; the norms' T stays the sequence's)
     attn = CA.ChunkAttention(tokens, parts=parts or CA.parts(tokens // branches, tokens // branches - 64),
                              branches=branches)
     return {
@@ -215,24 +230,29 @@ class Block:
 
     def __init__(self, tokens: int = TOKENS, *, model: dict | None = None,
                  image: tuple[MI.MossImage, bytes] | None = None, seed: int = 11, build: bool = True,
-                 pad: bool = True, parts: tuple[int, ...] | None = None, branches: int = 1) -> None:
+                 pad: bool = True, parts: tuple[int, ...] | None = None, branches: int = 1,
+                 chunk: int = CHUNK) -> None:
         """``model``: the weights dict of `moss_chain` (default: the synthetic seed-11 model); ``image``: the (image,
         bytes) pair (default: the synthetic model's pack); ``parts``: the attention's parts (``moss_attn_chunk``;
         default: one up to 2048 rows, else the video rows' halves with the text's appended to the last).
         ``branches``: the CFG branches of one chunk (the class docstring; ``tokens`` the whole chunk, each branch
-        ``tokens // branches`` rows and the attention's item size). ``pad``: the GEMMs' M is `rows_padded(tokens)`
-        (whole token chunks: the weight reads once a chunk; default) or ``tokens`` (the divisibility-chosen m, the
-        experiment's baseline: same arithmetic, 17 chunks at 1088 instead of 5)."""
+        ``tokens // branches`` rows and the attention's item size). ``pad``: the GEMMs' M is `rows_padded(tokens,
+        chunk)` (whole token chunks: the weight reads once a chunk; default) or ``tokens`` (the divisibility-chosen m,
+        the experiment's baseline: same arithmetic, 17 chunks at 1088 instead of 5). ``chunk``: the GEMMs' token chunk
+        (default ``CHUNK`` 256; ``moss_chain.CHUNK_PLANS`` for a forced one: 448 = 10 weight reads at 4480 rows, the
+        1024 x 1024 best; 384 = 3 reads at 1088's 1152; 512 = 9 reads at 4608, the count floor but slower)."""
         assert tokens % branches == 0 and branches >= 1, (tokens, branches)
+        chunk = chunk or CHUNK  # (0: the default 256-row chunk)
         self.tokens = tokens
         self.pad = pad
         self.branches = branches
         self.chunk = tokens // branches  # (one branch's rows: the attention's item size)
-        self.rows = rows_padded(tokens) if pad else tokens  # (the GEMMs' M: whole chunks; the sequence's rows)
+        self.gemm_chunk = chunk  # (the GEMMs' token chunk: the weight-read granularity)
+        self.rows = rows_padded(tokens, chunk) if pad else tokens  # (the GEMMs' M: whole chunks; the sequence's)
         self.array = tokens * D_MODEL  # (bf16 elements of a token buffer: H1b / H3 / H5 ...)
         self.model = MC.weights(seed) if model is None else model
         self.img, self.blob = MC.pack(self.model["w"]) if image is None else image  # (blob None: ``preload_sharded``)
-        self.group, self.attn = operators(tokens, rows=self.rows, parts=parts, branches=branches)
+        self.group, self.attn = operators(tokens, rows=self.rows, parts=parts, branches=branches, chunk=chunk)
         self.ops = [op for group in self.group.values() for op in group]
         self.cs_step = self.attn.n_cs * 2  # (a branch's cos / sin rows, bytes: ``set_chunk``'s write range per branch)
         self.lib = Library(self.NAME, self.ops)
@@ -379,8 +399,7 @@ class Block:
                 (self.group["qkv"][0], "H2", sl(qkv), "Q3"),
                 *self.attn.items(g="Q3"),
                 (self.group["o"][0], "A", sl(o), "H3o", "GATE_O"),
-                (add, "H3o", "H1b", "H3"),
-                (self.group["norm2"][0], "H3", "G2", "T2", "H4"),
+                (self.group["norm2"][0], "H3o", "H1b", "G2", "T2", "H3", "H4"),  # (its add = the o's residual)
                 (self.group["gate_up"][0], "H4", sl(gu), "GU"),
                 (self.group["down"][0], "GU", sl(dn), "H5o", "GATE_D"),
                 (add, "H5o", "H3", "H5")]
@@ -457,8 +476,10 @@ class Block:
         self.layers = pre.layers
         self.wbase = {(name, i): f"W{name.upper()}{i}" for name, n in MC.Sharded.SHARDS for i in range(n)}
         self.arow = self.group["norm1"][0].get_arg_spec()[1].nbytes  # (a gamma / shift row's bf16 bytes)
-        self.gate = self.group["o"][0].get_arg_spec()[3].nbytes  # (a gated GEMM's gate argument)
-        self.sidestep = 4 * self.arow + 2 * self.gate  # (a layer's shift1, gamma1, shift2, gamma2, gate_o, gate_d)
+        # (a gated GEMM's gate argument: the two GEMMs' pass widths may differ, ``chunk`` 512's o is n 32)
+        self.gate_o = self.group["o"][0].get_arg_spec()[3].nbytes
+        self.gate_d = self.group["down"][0].get_arg_spec()[3].nbytes
+        self.sidestep = 4 * self.arow + self.gate_o + self.gate_d  # (shift1, gamma1, shift2, gamma2, gate_o, gate_d)
         self.nwstep = self.group["attention"][0].get_arg_spec()[4].nbytes  # (a layer's NW object)
         self._buf("SIDE", self.layers * self.sidestep)
         self._buf("NWL", self.layers * self.nwstep)
@@ -496,7 +517,7 @@ class Block:
         s0, n0 = layer * self.sidestep, layer * self.nwstep
         t1, g1 = s0, s0 + self.arow  # (`Chain._side`: rows 0 / 1 are the shift and gamma)
         t2, g2 = s0 + 2 * self.arow, s0 + 3 * self.arow
-        go, gd = s0 + 4 * self.arow, s0 + 4 * self.arow + self.gate
+        go, gd = s0 + 4 * self.arow, s0 + 4 * self.arow + self.gate_o
 
         def span(start: int, size: int) -> str:
             return f"SIDE[{start}:{start + size}]"
@@ -509,11 +530,11 @@ class Block:
         return [(self.group["norm1"][0], stream, span(g1, self.arow), span(t1, self.arow), "H2"),
                 (self.group["qkv"][0], "H2", w["qkv"], "Q3"),
                 *self.attn.items(g="Q3", nw=f"NWL[{n0}:{n0 + self.nwstep}]"),
-                (self.group["o"][0], "A", w["o"], "H3o", span(go, self.gate)),
-                (add, "H3o", stream, "H3"),
-                (self.group["norm2"][0], "H3", span(g2, self.arow), span(t2, self.arow), "H4"),
+                (self.group["o"][0], "A", w["o"], "H3o", span(go, self.gate_o)),
+                # (norm 2 with the o's residual add: its sum writes H3 for the down's residual, its panels H4)
+                (self.group["norm2"][0], "H3o", stream, span(g2, self.arow), span(t2, self.arow), "H3", "H4"),
                 (self.group["gate_up"][0], "H4", w["gate_up"], "GU"),
-                (self.group["down"][0], "GU", w["down"], "H5o", span(gd, self.gate)),
+                (self.group["down"][0], "GU", w["down"], "H5o", span(gd, self.gate_d)),
                 (add, "H5o", "H3", "H5")]
 
     def set_step(self, mod: np.ndarray) -> None:
@@ -537,8 +558,8 @@ class Block:
             base = layer * self.sidestep
             for k, row in enumerate((0, 1, 3, 4)):
                 sides[base + k * self.arow:base + (k + 1) * self.arow] = side[row, :D_MODEL].view(np.uint8)
-            sides[base + 4 * self.arow:base + 4 * self.arow + self.gate] = MC.gate_arg(o, side[2, :D_MODEL]).view(np.uint8)
-            sides[base + 4 * self.arow + self.gate:base + self.sidestep] = MC.gate_arg(dn, side[5, :D_MODEL]).view(np.uint8)
+            sides[base + 4 * self.arow:base + 4 * self.arow + self.gate_o] = MC.gate_arg(o, side[2, :D_MODEL]).view(np.uint8)
+            sides[base + 4 * self.arow + self.gate_o:base + self.sidestep] = MC.gate_arg(dn, side[5, :D_MODEL]).view(np.uint8)
         self.b["SIDE"]._raw.map()[:sides.size] = sides
         self.b["SIDE"]._raw.sync_to_device()
 

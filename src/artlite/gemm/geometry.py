@@ -151,6 +151,7 @@ class GemmSpec:
     dual: int = 0
     qt: tuple[tuple[int, int, int], ...] = ()
     gate: bool = False  # (a DiT's AdaLN gate: C = gate x (A @ W^T), the per-channel gate a runtime side buffer)
+    c_l2: int = 2  # (the C FIFO's memtile depth: 1 frees half of a column's C objects for an A strip too large otherwise)
 
     def __post_init__(self) -> None:
         for name in ("out_cols", "blocks", "a_cols", "ablate", "qt"):
@@ -246,6 +247,7 @@ class Geometry:
     c_parts: int
     c_panels: int = 0  # (C as bf16 MMUL panels [M / 8][N / 8][c_panels]: the GEMM's 64 values first in each slot)
     gate: bool = False  # (``GemmSpec.gate``)
+    c_l2: int = 2  # (``GemmSpec.c_l2``: the C FIFO's memtile objects in flight)
     gate_n: int = 0  # (bf16 values of the gate argument: a column's object (``gate_obj``) per column)
     gate_col: int = 0  # (bf16 values of a column's gate: its passes' n channels)
     gate_obj: int = 0  # (bf16 of one column's object in the B stream (a memtile object, ``_gres`` reads its front))
@@ -577,7 +579,7 @@ class Geometry:
             tail=tail, ptail=spec.ptail, pt_part=spec.ptail_part, dual=dual, run=spec.run, qt=spec.qt,
             KA=KA, a_k0=a_k0, a_K=a_K, overrun=overrun, w_bytes=w_bytes, halves=halves, n_read=n_read, n=n, nm=nm,
             c_pack=c_pack, slots=slots, vp=vp, n_out=n_out, n_c=n_c, carry=None, win=n_out, c_parts=1,
-            c_panels=spec.c_panels, gate=gate, gate_n=gate_n, gate_col=gate_col, gate_obj=gate_obj)
+            c_panels=spec.c_panels, gate=gate, gate_n=gate_n, gate_col=gate_col, gate_obj=gate_obj, c_l2=spec.c_l2)
         if spec.ptail:  # (a pass pair's even and odd row tiles: the two parts of one C object, their panels in turn)
             assert silu and c_parts == 2 and halves == 1, "ptail: gate / up passes in pairs (lines)"
             return replace(plain, c_parts=2), None

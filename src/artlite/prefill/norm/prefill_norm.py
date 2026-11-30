@@ -48,8 +48,9 @@ class PrefillNormOperator(ArtcOperator):
         in the hold design). raw (no add): xn = x w, without the norm (a drafter's taps as panels: w of ones). bf16:
         xn as bf16 blocks of 8 tokens x 8 columns in the panels' order (128 B each, ``unit``: a PARO checkpoint's
         rotations read them, ``prefill.rotate``: rounded once per element, where a block's shared exponent loses the
-        small channels beside an outlier one, which the rotation would spread). shift (no add): xn = (x w) / rms(x)
-        + t, t a second weight argument of E bf16 (the shift of an AdaLN fold, whose scale is folded into w)."""
+        small channels beside an outlier one, which the rotation would spread). shift: xn = (x (+ d) w) / rms(x (+ d))
+        + t, t a second weight argument of E bf16 (the shift of an AdaLN fold, whose scale is folded into w); with
+        ``add`` the sum x + d is the first output (bit for bit an AddRowsOperator's) and the norm reads it."""
         assert T % (8 * cols) == 0 and T > 0 and E % CH == 0 and 1 <= cols <= COLS
         self.T, self.add, self.E, self.eps, self.cols, self.lo = T, add, E, eps, cols, lo
         self.d_pitch = d_pitch or E // COLS  # (pitch of delta's column blocks)
@@ -71,9 +72,9 @@ class PrefillNormOperator(ArtcOperator):
         self.pre, self.raw, self.bf16 = pre, raw, bf16
         assert not (bf16 and lo), "bf16 blocks: no lo panels"
         self.shift = shift
-        # (the shift: the replay design's pass B, its t a second input stream on the core and the shim: a delta's
-        #  chunks would need a third)
-        assert not shift or (self.replay and not (add or pre or lo or raw)), "shift: the replay design, no delta"
+        # (the shift: the replay design's pass B; with ``add`` the t row rides the x stream (as the weight's rows
+        # do), so the core keeps its two input channels: x and the delta)
+        assert not shift or (self.replay and not (pre or lo or raw)), "shift: the replay design, no pre / lo / raw"
         assert not raw or not (add or pre or lo), "raw: x's own panels"
         self.out_pitch, self.out_col = out_pitch or E, out_col
         assert not pre or not add, "pre: a norm without a delta"

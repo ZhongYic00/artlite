@@ -154,6 +154,7 @@ class GemmQOperator(ArtcOperator):
         qt: tuple[tuple[int, int, int], ...] = (),
         situ_lb: float = 25.0,
         gate: bool = False,
+        c_l2: int = 2,
     ):
         """``tiles``: decode tiles per pass (default 64 rows' worth; planar tiles: any count, MMUL-padded
         to a multiple of 16 rows; with ``silu`` whole SiLU groups, ``formats.gu_tiles``, or half groups of
@@ -211,7 +212,7 @@ class GemmQOperator(ArtcOperator):
             kc_group=kc_group, rt_stride=rt_stride, tiles=tiles, c_pack=c_pack, region_rt=region_rt, m=m,
             blocks=blocks, a_cols=a_cols, k_rep=k_rep, c_pairs=c_pairs, groups=groups, slots=slots,
             mc_param=mc_param, mc_unit=mc_unit, lines=lines, pace=pace, pass_step=pass_step, ptail=ptail, ptail_part=ptail_part,
-            c_panels=c_panels, run=run, dual=dual, qt=qt, gate=gate)
+            c_panels=c_panels, run=run, dual=dual, qt=qt, gate=gate, c_l2=c_l2)
         self.situ_lb = situ_lb
         self.geo, self.plan = self._size(*Geometry.variants(spec, dq_core=self.DQ_CORE), m=m)
         self.flow = Dataflow.make(self.geo)
@@ -361,12 +362,15 @@ class GemmQOperator(ArtcOperator):
         # (buffer, allowed regions in order of preference)
         if g.pair:  # the MAC streams X (or the partner's), A and the two C tiles: one region each; the dequant
             # reads B and ws and writes X: three regions; the C objects of the epilogue (cold) next to X
-            order = [("X", [0]), ("A", [1]), (target, [2]), ("st", [3]), ("ws", [2, 3, 0])]
-            order += [("C", [0, 3, 1])] if g.silu or g.dual else []
-            order += [("B", [3, 1, 0, 2])]
+            order = [("X", [0]), ("A", [1, 0, 2, 3]), (target, [2, 1, 3, 0]), ("st", [3]), ("ws", [2, 3, 0])]
+            order += [("C", [0, 3, 1, 2])] if g.silu or g.dual else []
+            order += [("B", [3, 0, 1, 2])]
         else:
-            order = [("st", [0]), ("A", [1]), (target, [2])] + ([("C", [0, 3, 1])] if g.silu or g.c_pairs else [])
-            order += [("B", [3])]
+            # (a stream wider than a region (m > 112 at n 64, m > 128 at n 32) puts its objects in the spare
+            # regions rather than leaving the whole layout to aiecc: the two A objects then alternate banks)
+            order = [("st", [0]), ("A", [1, 0, 2, 3]), (target, [2, 1, 3, 0])] + \
+                    ([("C", [0, 3, 1, 2])] if g.silu or g.c_pairs else [])
+            order += [("B", [3, 0, 1, 2])]
         if g.gate:  # (the gate's object, read in the epilogue: with A's or st's region where it fits)
             order += [("G", [1, 3, 0, 2])]
         if sizes["lut"][0]:  # (a GELU table's two copies in two regions: the gathers of the two halves of a vector)
@@ -379,10 +383,12 @@ class GemmQOperator(ArtcOperator):
             need = n * align64(sz)
             r = next((r for r in regions if free[r] >= need and not (name == "lutb" and nxt[r] // REGION
                                                                       == layout["lut"][0] // REGION)), None)
-            if r is None and name == "C" and g.dual:  # (the epilogue's C objects, cold: one where each fits)
+            if r is None and n > 1:  # (the objects one by one, each where it fits: a stream of more than a region,
+                # or the epilogue's cold C objects; a space too small for one is taken and wasted otherwise)
                 layout[name] = []
                 for _ in range(n):
-                    r = next((r for r in regions if free[r] >= align64(sz)), None)
+                    r = next((r for r in regions if free[r] >= align64(sz)
+                              and not (name == "lutb" and nxt[r] // REGION == layout["lut"][0] // REGION)), None)
                     if r is None:
                         return None
                     layout[name].append(nxt[r])
