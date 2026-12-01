@@ -1,8 +1,8 @@
 # artlite-cli
 
-Generates text from a prompt with a GGUF model, or an image with a diffusers pipeline (Stable Diffusion 1.5). The
-options follow llama.cpp's `llama-cli` where it has an equivalent, the image options stable-diffusion.cpp's `sd-cli`
-(except `--sampler`).
+Generates text from a prompt with a GGUF model, or an image with a diffusers pipeline (Stable Diffusion 1.5,
+MOSS-Image). The options follow llama.cpp's `llama-cli` where it has an equivalent, the image options
+stable-diffusion.cpp's `sd-cli` (except `--sampler`).
 
 ```bash
 artlite-cli -m lmstudio-community/Llama-3.2-1B-Instruct-GGUF/Llama-3.2-1B-Instruct-Q4_K_M.gguf \
@@ -11,6 +11,8 @@ artlite-cli -m openbmb/MiniCPM-V-4.7-1B-gguf/MiniCPM-V-4_7-1B-Q4_K_M.gguf \
     --mmproj openbmb/MiniCPM-V-4.7-1B-gguf/mmproj-model-f16.gguf --image photo.jpg -p "Describe the image."
 artlite-cli -m stable-diffusion-v1-5/stable-diffusion-v1-5 -p "a photograph of an astronaut riding a horse" \
     -o astronaut.png
+artlite-cli -m OpenMOSS-Team/MOSS-Image-SFT -p "A red apple on a wooden table, soft daylight, photorealistic" \
+    -o apple.png --steps 8 --cfg-scale 3.0 --width 512 --height 512 --seed 42
 ```
 
 `-m` (required) is a GGUF file, a Hugging Face checkpoint directory or a diffusers directory, or a path relative to
@@ -90,16 +92,18 @@ stderr counts each kind's draft tokens and the accepted ones.
 
 ## Images
 
-A diffusers directory as `-m` generates a 512x512 PNG ([Stable Diffusion 1.5](models/sd15.md)). The PNG goes to
-`-o`; the load time and each phase's time go to stderr.
+A diffusers directory as `-m` generates a PNG: 512x512 for [Stable Diffusion 1.5](models/sd15.md), 512x512 or
+1024x1024 for [MOSS-Image](models/moss-image.md). The PNG goes to `-o`; the load time and each phase's time go to
+stderr. MOSS-Image's sampler is the official shift-5 Euler whatever `--sampler` says (a note when it is not `euler`),
+and its card's few-step run is `--steps 8 --cfg-scale 3.0` (the defaults below are Stable Diffusion 1.5's).
 
 | option | |
 |---|---|
 | `-p TEXT`, `-f FILE` | the image's description, or a file holding it |
 | `--negative-prompt TEXT` | what the image should not show (default: none) |
-| `--steps N` | sampling steps (default 20) |
-| `--cfg-scale X` | classifier-free guidance scale (default 7.0) |
-| `--sampler NAME` | `euler_a` (default), `euler`, `ddim` |
+| `--steps N` | sampling steps (default 20; MOSS-Image's card: 8) |
+| `--cfg-scale X` | classifier-free guidance scale (default 7.0; MOSS-Image's official: 3.0) |
+| `--sampler NAME` | `euler_a` (default), `euler`, `ddim` (MOSS-Image: accepted and ignored, its scheduler has the shift-5 Euler alone) |
 | `-s SEED`, `--seed` | the noise's seed (default 1608560892) |
 | `-o FILE`, `--output` | the PNG file (default `output.png`) |
-| `-W N`, `--width`; `-H N`, `--height` | image size (512 only for now) |
+| `-W N`, `--width`; `-H N`, `--height` | image size (512 only for Stable Diffusion 1.5; 512 or 1024, square, for MOSS-Image) |

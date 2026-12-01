@@ -8,7 +8,7 @@ passes pads with zero rows — both never read by the GEMMs that matter, but the
 
 This is the layout, not the weights: a synthetic bf16 tensor of the right shape packs the same bytes the model's would
 (the packer takes the model's (N, K) matrix, pads it, and rounds to the image's BFP16 blocks), so the offsets, the tile
-walk and the byte totals can be asserted without a 10 GB download. `from_file` is the other end: the MOSS-Image
+walk and the byte totals can be asserted without the checkpoint's tensors. `from_file` is the other end: the MOSS-Image
 checkpoint's bf16 shards -> the same (N, K) matrices -> the same bytes.
 
 The checkpoint's 463 tensors and where the block's image takes them (the rest of the model's tensors are the head's,

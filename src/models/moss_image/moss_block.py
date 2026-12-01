@@ -57,7 +57,7 @@ takes), and the m chooser only takes an m that divides the prompt: at 1088 it fa
 sequence's rows (past the last branch's too): all-zero A rows whose C lands past the sequence and is dropped, and the
 norms, the attention and the adds keep the sequence's T, so the attention's chunk ceiling, the branches' byte ranges
 and the head's rows are unchanged. The padding costs the GEMMs' MAC work for those rows (192 rows of the 1280 at
-1088, +17.6%) and nothing else; ``pad=False`` is the experiment's baseline (the m the divisibility chooses). The
+1088, +17.6%) and nothing else; ``pad=False`` keeps the sequence's own rows (the m the divisibility chooses). The
 3072-K GEMMs' A strips stay in the memtile at m 64 (108 KB); down's 8192-K strip does not (36 KB K-chunk objects,
 refetched per pass).
 
@@ -242,7 +242,7 @@ class Block:
         1024 best; 384 = 3 reads at 1088's 1152; 512 = 9 reads at 4608, the count floor but slower). ``qb``: the
         attentions' row blocks per head and pass (``CA.ChunkAttention(qb)``: 4, 128-query passes, the multi-part
         chunk's; None: its default). ``pad``: the GEMMs' M is `rows_padded(tokens, chunk)` (whole token chunks: the
-        weight reads once a chunk; default) or ``tokens`` (the divisibility-chosen m, the experiment's baseline: same
+        weight reads once a chunk; default) or ``tokens`` (the divisibility-chosen m, the unpadded form: the same
         arithmetic, 17 chunks at 1088 instead of 5)."""
         assert tokens % branches == 0 and branches >= 1, (tokens, branches)
         chunk = chunk or CHUNK  # (0: the default 256-row chunk)

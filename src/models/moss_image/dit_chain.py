@@ -1,4 +1,4 @@
-"""The DiT block's arithmetic on the host side, segment by segment (a3-1's chain).
+"""The DiT block's arithmetic on the host side, segment by segment: the reference the chain's segments are judged by.
 
 The shapes are the design's: the channels padded to the 80-channel blocks (3072 -> 3200, 8192 -> 8240); the head
 operations (the per-head RMSNorm of the 128, the DiT's rotate-half) on the *real* 3072 dims, their inputs cut back
@@ -6,8 +6,9 @@ from the padded stream and their results padded again for the next GEMM's A. The
 (only its weights' rows pad). A norm's rms is over the model's 3072 (the design's record), not the padded row.
 
 ``attn()`` is the interface: its device implementation is the prefill overlay's ``AttnOperator`` (non-causal,
-``Shape(hd=128, qh=3, per=1)``, a chunk of ~4096 tokens — the prototype's parameters pending its compile window); the
-host fallback is softmax attention over the bfp16 operands, the operator's own reference arithmetic.
+``Shape(hd=128, qh=3, per=1)``; each part of the joint chunk holds up to 2 048 rows,
+``moss_attn_chunk.parts``); the host fallback is softmax attention over the bfp16 operands, the operator's own
+reference arithmetic.
 """
 
 import numpy as np
@@ -76,9 +77,9 @@ def head_prep(x: np.ndarray, angles: np.ndarray, g: np.ndarray) -> np.ndarray:
 def attn(q: np.ndarray, k: np.ndarray, v: np.ndarray, *, chunk: int = 4096) -> np.ndarray:
     """THE INTERFACE: the joint sequence's attention (the queries ``q``, the keys ``k`` and values ``v`` of the padded
     streams). Each chunk of ``chunk`` queries attends to the *whole* KV (the prefill operator's non-causal semantics:
-    ``Kind.NONCAUSAL``, ``Shape(hd=128, qh=3, per=1)``, a chunk of ~4096 tokens; its prototype's measured parameters
-    set ``chunk``). Host fallback (below): softmax attention over the bfp16 operands, per head — the operator's own
-    reference arithmetic."""
+    ``Kind.NONCAUSAL``, ``Shape(hd=128, qh=3, per=1)``; ``chunk`` is the fallback's own query block and does not
+    change the result). Host fallback (below): softmax attention over the bfp16 operands, per head — the operator's
+    own reference arithmetic."""
     kk = q8(k)[:, :DM].reshape(-1, HEADS, HD).transpose(1, 0, 2)
     vv = q8(v)[:, :DM].reshape(-1, HEADS, HD).transpose(1, 0, 2)
     out = np.zeros((len(q), DP), np.float32)

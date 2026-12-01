@@ -13,7 +13,7 @@ rows, no pass padding.
 One item, not two: the norm's bfp16 output panels are the GEMM's A in the same dispatch (the chain's norm1 -> qkv
 hand-off, on one design), so a forward's head is one dispatch of two ops.
 
-The rows are the video ones, and the m2 block's stream (``moss_block.Block``'s ``H5``, the last layer's output) lies on
+The rows are the video ones, and ``moss_block.Block``'s stream (its ``H5``, the last layer's output) lies on
 the device where the head wants it: the fused ELF's A argument is an **external** buffer at the block's ``H5`` BO, so
 the head reads the stream in place — no read-back, no fp32 conversion (a 1024 x 1024 forward's 25 MB of host traffic
 a head) and the CFG merge's second branch is the same BO at its branch's byte offset. The chain path's stream is the
@@ -95,7 +95,7 @@ class Head:
     """The video rows' head on the device: the norm (the folded gamma and the step's shift) and the 3072 -> 128 GEMM, in
     one fused ELF and one dispatch.
 
-    ``stream``: (device BO, byte offset) of the rows in place (the m2 block's ``H5``: the head's A argument is an
+    ``stream``: (device BO, byte offset) of the rows in place (``moss_block``'s ``H5``: the head's A argument is an
     external buffer of that BO, re-pointed per run: ``run(offset=...)``); None: the head writes its own A from the host
     (``run(x_rows)``: the chain path)."""
 

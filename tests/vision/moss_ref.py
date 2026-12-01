@@ -1,3 +1,6 @@
+# Vendored from OpenMOSS-Team's pipeline_moss_image.py, the inference code shipped with the MOSS-Image-SFT
+# checkpoint (Apache-2.0). Modified for Artlite: the pipeline's plumbing and training code are gone, an
+# independent checkpoint reader and BFP16 packer are added, and only the model classes' arithmetic is kept.
 """MOSS-Image's DiT as a self-contained torch reference (tests only): the official ``pipeline_moss_image.py``'s model
 classes with diffusers / transformers / VAE / scheduler removed, so only torch and the checkpoint remain.
 
