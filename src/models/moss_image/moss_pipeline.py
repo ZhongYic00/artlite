@@ -12,7 +12,7 @@ chain's four weight segments re-point at each layer; `moss_weights` packs them),
 its side buffer. The step's two modulations are read once a prompt (`moss_chain.modulations`: the checkpoint's two
 Linears are 132 MB, and a per-step read measured 0.23 s of a 512 x 512 step's host time, 0.3-0.4 s of a 1024 x 1024
 step's, with the weights resident). The head reads the video rows only: the host's arithmetic (`moss_stream.Head`),
-the official one (bf16 operands, fp32 accumulate: `tests/vision/test_moss_stream.py`).
+the official one (bf16 operands, fp32 accumulate: `tests/moss_image/test_dit.py`).
 
 The DiT's path is a switch: ``block="chain"`` (the default) is `Chain`'s seven segments and the attention host-dispatched
 per layer; ``block="m2"`` is `moss_block.Block`'s one dispatch a layer, the stream and the intermediate buffers staying on
@@ -117,7 +117,7 @@ def unpatchify(rows: np.ndarray, height: int, width: int) -> np.ndarray:
 class ImagePipeline:
     """The DiT's joint pass and the sampling loop: text rows in, the latents out; ``vae``: what decodes them.
 
-    ``vae="cpu"`` (the default) leaves the latents to the official CPU decoder (``tests/vision/moss_vae.py`` in an
+    ``vae="cpu"`` (the default) leaves the latents to the official CPU decoder (``tests/moss_image/moss_vae.py`` in an
     environment with torch, as the first image's run did); ``vae="npu"`` decodes them in this process with
     ``models.moss_image.vae.NpuVae`` on a ``VisionDevice`` (the pipeline's own, shared by every decode; the DiT's segments
     run on their ``artlite.Device`` contexts, so this is a second context)."""
@@ -341,7 +341,7 @@ class ImagePipeline:
         and weights' load, in seconds."""
         if self.vae != "npu":
             raise RuntimeError(f"vae={self.vae!r}: the CPU decoder is the reference out of process "
-                               f"(tests/vision/moss_vae.py); build the pipeline with vae='npu'")
+                               f"(tests/moss_image/moss_vae.py); build the pipeline with vae='npu'")
         t0 = time.perf_counter()
         if self._decoder is None:
             from . import vae as V
@@ -362,7 +362,7 @@ class ImagePipeline:
         written at ``out_png``, and the decode's seconds in ``timings["vae_decode"]``."""
         if self.vae != "npu":
             raise RuntimeError(f"vae={self.vae!r}: the CPU decoder is the reference out of process "
-                               f"(tests/vision/moss_vae.py); build the pipeline with vae='npu'")
+                               f"(tests/moss_image/moss_vae.py); build the pipeline with vae='npu'")
         self.load_vae()
         t0 = time.perf_counter()
         image = self._decoder(np.asarray(latents, np.float32))

@@ -7,7 +7,7 @@ a pass's rows sit at the positions T .. T + S - 1, past every one of them: each 
 pass's own new K / V rows are zero (the chunk is already complete in the cache), so the only keys a row sees beyond the
 chunk are those few zero rows: a zero key scores 0, which costs one of the chunk's T keys' weights in the softmax's
 denominator (a zero row's V adds nothing). Their count is the row's index in the pass (1 .. S), so a pass's last row
-pays S keys of T: the segment's measured rel-L2 carries it (``tests/vision/test_moss_c.py``).
+pays S keys of T: the segment's measured rel-L2 carries it (``tests/moss_image/test_dit.py``).
 
 Rows come 4 to a pass (`AttnShape.slots`; the 8-slot design is the one-pass form and is refused for more KV heads than
 columns), so a 512-token chunk takes 128 passes. Every pass has the *same* cache (the chunk's K / V) and the same

@@ -8,7 +8,7 @@ torch and diffusers are not the engine's dependencies (``tests/test_no_torch.py`
 environment that has them::
 
     uv venv /tmp/moss-vae && uv pip install --python /tmp/moss-vae/bin/python torch diffusers
-    /tmp/moss-vae/bin/python tests/vision/moss_vae.py latents.npy image.png --height 512 --width 512
+    /tmp/moss-vae/bin/python tests/moss_image/moss_vae.py latents.npy image.png --height 512 --width 512
 
 The latents file is the pipeline's ``sample`` output (``numpy.save`` of the (1, 128, H, W) fp32 array).
 """
