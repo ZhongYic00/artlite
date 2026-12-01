@@ -31,6 +31,8 @@ from .tokenizer import ClipTokenizer
 SIZES = (512,)  # image widths and heights the pipeline runs (the NPU's designs are for 512 x 512)
 LATENT_CHANNELS = 4
 LATENT_SCALE = 8  # image pixels per latent pixel
+STEPS = 20  # the card's default run (``StableDiffusion.default_steps``: what the CLI leaves unset)
+GUIDANCE = 7.0  # the card's classifier-free guidance scale (``StableDiffusion.default_cfg_scale``)
 
 
 class TextEncoder(Protocol):
@@ -106,6 +108,9 @@ class StableDiffusion:
 
     name = "Stable Diffusion 1.5"
     sizes = SIZES  # (the image widths and heights the UNet's designs run)
+    default_steps = STEPS  # (the request the CLI leaves unset: ``txt2img``'s own default)
+    default_cfg_scale = GUIDANCE
+    default_sampler = "euler_a"
     check_request = staticmethod(check_request)
 
     def __init__(self, path: str, *, backend: Backend | None = None):
@@ -114,7 +119,7 @@ class StableDiffusion:
         self.schedule = Schedule.from_config(os.path.join(path, "scheduler", "scheduler_config.json"))
         self.backend = backend or load_backend(path, prompts=[self.tokenizer.encode("")])  # (the usual negative prompt)
 
-    def txt2img(self, prompt: str, *, negative_prompt: str = "", steps: int = 20, cfg_scale: float = 7.0,
+    def txt2img(self, prompt: str, *, negative_prompt: str = "", steps: int = STEPS, cfg_scale: float = GUIDANCE,
                 sampler: str = "euler_a", seed: int = 42, width: int = 512, height: int = 512,
                 progress: Callable[[int, int], None] | None = None) -> Txt2Img:
         """An image of ``prompt``: ``steps`` steps of ``sampler`` (``SAMPLERS``) with guidance ``cfg_scale`` away from
