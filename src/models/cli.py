@@ -1,12 +1,13 @@
 """artlite-cli: generate text from a prompt with a GGUF model on the NPU, its architecture read from the file
-(``models.open_model``), or an image with a diffusers pipeline (``models.open_pipeline``: Stable Diffusion 1.5). The
-options follow llama.cpp's ``llama-cli`` where it has an equivalent, the image options stable-diffusion.cpp's
-``sd-cli`` (but ``--sampler``).
+(``models.open_model``), or an image with a diffusers pipeline (``models.open_pipeline``: Stable Diffusion 1.5,
+MOSS-Image). The options follow llama.cpp's ``llama-cli`` where it has an equivalent, the image options
+stable-diffusion.cpp's ``sd-cli`` (but ``--sampler``).
 
     artlite-cli -m lmstudio-community/Llama-3.2-1B-Instruct-GGUF/Llama-3.2-1B-Instruct-Q4_0.gguf -p "..."
     artlite-cli -m openbmb/MiniCPM-V-4.7-1B-gguf/MiniCPM-V-4_7-1B-Q4_K_M.gguf \\
         --mmproj openbmb/MiniCPM-V-4.7-1B-gguf/mmproj-model-f16.gguf --image photo.jpg -p "Describe the image."
     artlite-cli -m stable-diffusion-v1-5/stable-diffusion-v1-5 -p "..." -o image.png
+    artlite-cli -m OpenMOSS-Team/MOSS-Image-SFT -p "A red apple on a wooden table." -o apple_512.png --steps 8
 
 Text: the prompt goes through the model's chat template (``--raw``: as it is), with ``--image``, ``--video`` and
 ``--audio`` files (a model with a vision or speech encoder: ``--mmproj``) as llama.cpp's ``llama-mtmd-cli`` places them
@@ -31,14 +32,13 @@ import numpy as np
 
 from artlite.model_config import MODELS_DIR, model_path
 
-from . import is_diffusers, open_model, open_pipeline, structured
+from . import is_diffusers, open_model, open_pipeline, pipeline_class, structured
 from .audio import N_FFT, SR, load_audio
 from .detokenizer import StreamDecoder
 from .hostenv import memory_note, performance_mode, stale_install
 from .model import MEDIA_MARKER, Model, media_parts
 from .npu_model import NpuModel, auto_capacity
 from .sampling import seed
-from .sd15.pipeline import check_request
 from .sd15.png import write_png
 from .sd15.sampling import SAMPLERS
 from .sequence import token_ids
@@ -48,7 +48,7 @@ from .templating import TEMPLATE_RESERVED, template_option
 
 def arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="artlite-cli", description="Generate text with a GGUF model on the NPU, or an "
-                                "image with a diffusers pipeline (Stable Diffusion 1.5)")
+                                "image with a diffusers pipeline (Stable Diffusion 1.5, MOSS-Image)")
     p.add_argument("-m", "--model", required=True, type=model_path,
                    help=f"GGUF file or diffusers directory; a relative path is also looked up in the models directory "
                         f"({MODELS_DIR}, ARTLITE_MODELS_DIR)")
@@ -129,8 +129,10 @@ def arg_parser() -> argparse.ArgumentParser:
     img.add_argument("--sampler", choices=SAMPLERS, default="euler_a", help="sampling method (default: euler_a)")
     img.add_argument("-o", "--output", help="the PNG file to write (default: output.png); --tts: the WAV file (default: "
                      "output.wav)")
-    img.add_argument("-W", "--width", type=int, default=512, help="image width (512 only for now)")
-    img.add_argument("-H", "--height", type=int, default=512, help="image height (512 only for now)")
+    img.add_argument("-W", "--width", type=int, default=512,
+                     help="image width (512, or 1024 for MOSS-Image)")
+    img.add_argument("-H", "--height", type=int, default=512,
+                     help="image height (512, or 1024 for MOSS-Image)")
     return p
 
 
@@ -162,7 +164,8 @@ def generate_image(args: argparse.Namespace) -> None:
     name = os.path.basename(os.path.normpath(args.model))
     t0 = time.perf_counter()
     try:
-        check_request(width=args.width, height=args.height, steps=args.steps)
+        cls = pipeline_class(args.model)  # (its request's sizes, before a load)
+        cls.check_request(width=args.width, height=args.height, steps=args.steps)
         text = prompt_text(args)
         sd = open_pipeline(args.model)
     except (OSError, ValueError, NotImplementedError) as e:
@@ -177,14 +180,19 @@ def generate_image(args: argparse.Namespace) -> None:
 
     out = sd.txt2img(text, negative_prompt=args.negative_prompt, steps=args.steps, cfg_scale=args.cfg_scale,
                      sampler=args.sampler, seed=args.seed, width=args.width, height=args.height, progress=progress)
+    output = args.output or "output.png"
     try:
-        write_png(args.output or "output.png", out.pixels)
+        if out.png is not None:  # (the pipeline's own decoder wrote the file: MOSS-Image's reference bytes)
+            with open(output, "wb") as f:
+                f.write(out.png)
+        else:
+            write_png(output, out.pixels)
     except OSError as e:
         fail(e)
     steps = f"{args.steps} step{'s' * (args.steps > 1)}"
     sys.stderr.write(f"text encoder: {out.t_text:.2f} s; {steps} ({args.sampler}, cfg scale {args.cfg_scale:g}): "
                      f"{out.t_steps:.2f} s ({out.t_steps / args.steps:.2f} s per step); VAE decoder: {out.t_vae:.2f} s\n"
-                     f"{args.output or 'output.png'}: {args.width}x{args.height}, seed {args.seed}\n")
+                     f"{output}: {args.width}x{args.height}, seed {args.seed}\n")
 
 
 def speak(args: argparse.Namespace, options: dict[str, object]) -> None:

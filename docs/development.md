@@ -170,6 +170,7 @@ table is the registry's (`tests/test_settings.py` compares it).
 | `ARTLITE_LLAMA_CPP_DIR` | the llama.cpp CPU build the reference tests load. Read at import. | /src/llama.cpp |
 | `ARTLITE_CACHE_DIR` | the build cache. Read at import. | ~/.cache/artlite |
 | `ARTLITE_MOSS_PACK_CACHE` | cache the MOSS-Image DiT's packed weights on disk (`common/moss-image`: a later load reads the 5.35 GB blob instead of packing the checkpoint). | on; `0` turns it off |
+| `ARTLITE_MOSS_TEXT` | the MOSS-Image text encoder's GGUF file (Qwen3.5-9B; a relative path is looked up in the models directory, `model_config.model_path`). | lmstudio-community/Qwen3.5-9B-GGUF/Qwen3.5-9B-Q4_K_M.gguf |
 | `ARTLITE_CACHE_GC` | the build cache's automatic cleaning, after a process that built something, once a day: `auto` (`superseded=1d,unused=30d,pack=1d`), `off`, or rules that replace some of these (`superseded=4h,pack=off,size=30G`; also `legacy`, `interval`); `artlite-cache clean` applies them too. | auto |
 | `ARTLITE_BACKEND` | the NPU backend: `xdna` (the amdxdna driver) or `xrt` (XRT). Read at import. | the platform's own (xdna on Linux, xrt on Windows) |
 | `ARTLITE_COMPILE_JOBS` | concurrent design builds (1: serial). | the CPU count |
