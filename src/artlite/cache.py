@@ -254,11 +254,9 @@ KINDS = (
     Kind("kmath", "common", ("kmath", rf"\w+_{_H}{{16}}\.npy")),
     Kind("goldens", "common", ("goldens", rf"\w+_{_H}{{16}}")),
     Kind("ui", "common", ("ui", r"(?!tmp)[\w.-]+"), True, "index.html"),
-    Kind("moss", "common", ("moss-image", rf"{_H}{{64}}\.packed")),
     Kind("pace", "common", ("pace.json",), role="state"),
     Kind("server", "common", ("server", "models.json"), role="state"),
     Kind("temp", "common", ("kmath", rf"\w+_{_H}{{16}}\.npy\.\d+\.npy"), role="temp"),
-    Kind("temp", "common", ("moss-image", rf"{_H}{{64}}\.packed\.\d+\.\d+\.tmp"), role="temp"),
     Kind("temp", "common", ("goldens", rf"\w+_{_H}{{16}}\.\d+\.tmp"), role="temp"),
     Kind("temp", "common", ("ui", r"tmp\w{8}"), True, role="temp"),
     Kind("temp", "common", ("server", r"\.models\.\w+"), role="temp"),
@@ -285,7 +283,7 @@ _STRUCTURE = {"tc": (MARKER, TOOLCHAIN_JSON), "common": (MARKER, "gc.json", "gc.
 # (directories a cleaning removes once empty, deepest first: below an owned directory, and the legacy layout's)
 _DIRS = {"tc": ("pch", "render", "vision/*/*", "vision/*", "vision", "ledger/work", "ledger", "variant_search",
                 "locks", "trash"),
-         "common": ("kmath", "goldens", "ui", "server", "moss-image", "trash"),
+         "common": ("kmath", "goldens", "ui", "server", "trash"),
          "legacy": ("operators", "render", "kmath", "ledger/work", "ledger", "variant_search", "ui", "server",
                     f"{_VISION}/*", _VISION)}
 

@@ -181,9 +181,6 @@ CACHE_DIR = _declare(
     "CACHE_DIR", "path", "~/.cache/artlite", "the build cache",
     _home_path(".cache", "artlite"), read="import",
     why="the cache's root is a module constant (``cache.ROOT``)")
-MOSS_PACK_CACHE = _declare(
-    "MOSS_PACK_CACHE", "flag", ON, "cache the MOSS-Image DiT's packed weights on disk (``common/moss-image``: a later "
-    "load reads the 5.35 GB blob instead of packing the checkpoint)", _off_when_zero)
 MOSS_TEXT = _declare(
     "MOSS_TEXT", "path", "lmstudio-community/Qwen3.5-9B-GGUF/Qwen3.5-9B-Q4_K_M.gguf",
     "the MOSS-Image text encoder's GGUF file (Qwen3.5-9B; a relative path is looked up in the models directory, "

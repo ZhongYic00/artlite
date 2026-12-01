@@ -160,3 +160,18 @@ def test_the_joint_angles_are_the_official_rope_rows() -> None:
     assert np.allclose(angles[1024:1048, 16:32], np.arange(24)[:, None] * (1.0 / 1e4 ** (np.arange(16) / 16)))
     assert np.allclose(angles[:1024, 16:32], angles[0, 16:32])  # (every video row the same f = 24)
     assert np.allclose(angles[1024 + 24:, :16], 0.0) and np.allclose(angles[1024 + 24:, 32:], 0.0)
+
+
+@pytest.mark.slow
+def test_a_prompt_s_modulations_are_the_per_step_ones() -> None:
+    """`moss_chain.modulations`: one read of the checkpoint, a ``time`` a step — the same values as `step_modulation` and
+    `head_modulation` per timestep, bit for bit (the sink the pipeline's sampling loop reads instead of 132 MB a step)."""
+    path = _checkpoint()
+    times = MP.timesteps(MP.sigmas(8))
+    mods, heads = MC.modulations(path, times)
+    assert len(mods) == len(heads) == len(times) == 8
+    assert mods[0].shape == (P.MOD_SLOTS, P.D_MODEL) and heads[0].shape == (2, P.D_MODEL)
+    for i in (0, 3, 7):
+        assert np.array_equal(mods[i], MC.step_modulation(path, float(times[i])), i)  # (bit for bit)
+        assert np.array_equal(heads[i], MC.head_modulation(path, float(times[i])), i)
+    print("\n  8 steps' modulations: one read, == step_modulation / head_modulation per step, bit for bit")

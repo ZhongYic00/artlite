@@ -392,56 +392,13 @@ def values(panel: np.ndarray, cols: int, tokens: int = TOKENS) -> np.ndarray:
 
 # ---- the chain ------------------------------------------------------------------------------------------------------
 
-class _LayerView:
-    """A layer's regions in the whole-model image: a `MossImage`'s ``at`` for that layer's bytes, and the image's own
-    offsets the chain's `load` slices (`moss_weights.ModelImage`'s layer-major layout)."""
-
-    def __init__(self, layout: dict[str, tuple[int, int]], layer: int) -> None:
-        self.layout, self.layer = layout, layer
-
-    def at(self, name: str) -> tuple[int, int]:
-        """The layer's region, or the whole model's shared patch embed."""
-        return self.layout["patch_embed"] if name == "patch_embed" else self.layout[f"L{self.layer}.{name}"]
-
-
-class Blobs:
-    """Every layer's packed image and its four gammas in host memory (5.35 GB): the 42-block walk's swap is a copy into
-    the chain's W buffers (no checkpoint read, no repack). The image is one host BO, packed by the native packer in
-    ``WeightBuffer``'s thread (`moss_weights.ModelImage`: the whole model's image, layer-major), and `layer` cuts it."""
-
-    def __init__(self, path: str, layers: int = P.LAYERS) -> None:
-        from artlite.overlay import WeightBuffer
-
-        self.path, self.layers = path, layers
-        self.cp = MW.Checkpoint(path)
-        self.weights = WeightBuffer(MW.ModelImage(self.cp, layers))
-        self.gammas = [layer_norms(path, layer) for layer in range(layers)]
-        self.layout = MI.model_regions()
-        self._blob: np.ndarray | None = None
-
-    def wait(self) -> None:
-        """Until the image is packed."""
-        self.weights.wait()
-        if self._blob is None:
-            self._blob = self.weights.buffer()[1].map()
-
-    def layer(self, layer: int) -> tuple[_LayerView, np.ndarray, dict[str, np.ndarray]]:
-        self.wait()
-        assert self._blob is not None
-        return _LayerView(self.layout, layer), self._blob, self.gammas[layer]
-
-    @property
-    def bytes(self) -> int:
-        """The packed image's bytes (5.35 GB for the model's 42 layers)."""
-        return self.weights.image.nbytes
-
-
 class Sharded(MW.PackedWeights):
     """Every layer's weight bytes in the weight segments' BOs: one BO per segment (the gate up's two, 21 layers each,
     keep every BO and every layer's offset inside the AIE's 32-bit windows), a layer's image at ``layer * size``.
 
     ``at`` gives the (BO, byte offset) a segment addresses; the chain's `load_layer` re-points it. The BOs are the
-    weights' only copy: `preload` writes the checkpoint's packed regions into them and drops the host blobs."""
+    weights' only copy: the pack (`moss_weights.PackedWeights`) writes the checkpoint's packed regions into them and
+    drops the host's image."""
 
 
 class Chain:
@@ -473,7 +430,6 @@ class Chain:
         self.angles = adaln.rope_angles(2, 240, 32)  # (the synthetic chain: h * w = 480 video rows and 32 text's)
         self.valid = tokens  # (the token stream's real rows: the joint sequence's video then text; the rest padding)
         self.layer = 0  # (the layer in the chain's W buffers)
-        self.blobs = None  # (every layer's packed image in host memory, `preload`: a swap is a copy)
         self.sharded_pre = None  # (every layer's image in the segment BOs, `preload_sharded`: a swap re-addresses them)
         self.sharded = {}  # (the weight segments' external-W instances, `preload_sharded`)
         self.q3b = None  # (the attention's C panels)
@@ -493,16 +449,10 @@ class Chain:
 
     def set_layer(self, layer: int, path: str | None = None) -> None:
         """A layer's weights into the chain's buffers (the 42-block walk's swap): its four projections' image (the
-        preloaded bytes when `preload` ran and no ``path`` is given: a copy; the segment BOs when `preload_sharded`
-        did: a re-addressing), its two norms' gammas folded with the
-        step modulation, its q / k gammas. The patch embed is the model's shared video embedder: it stays."""
+        segment BOs' re-addressing when `preload_sharded` ran; else the checkpoint's copy), its two norms' gammas
+        folded with the step modulation, its q / k gammas. The patch embed is the model's shared video embedder: it
+        stays."""
         self.load_layer(layer, path)
-
-    def preload(self, path: str, layers: int = P.LAYERS) -> Blobs:
-        """Every layer's packed image and gammas in host memory: the walk's swap is then `load_layer`'s copy (the image
-        packs in ``WeightBuffer``'s thread; the first dispatch waits, `wait`)."""
-        self.blobs = Blobs(path, layers)
-        return self.blobs
 
     def preload_sharded(self, path: str, layers: int = P.LAYERS, *, weights: "Sharded | None" = None) -> "Sharded":
         """Every layer's image into the segment BOs and the four weight segments re-pointed at them: the walk's swap is
@@ -522,17 +472,14 @@ class Chain:
         return self.sharded_pre
 
     def wait(self) -> None:
-        """Until the weights are where the segments address them (``preload_sharded``: the pack's thread;
-        ``preload``: the image's). A dispatch calls it."""
+        """Until the weights are where the segments address them (``preload_sharded``: the pack's thread). A dispatch
+        calls it."""
         if self.sharded_pre is not None:
             self.sharded_pre.wait()
-        if self.blobs is not None:
-            self.blobs.wait()
 
     def load_layer(self, layer: int, path: str | None = None) -> None:
-        """A layer's weights and gammas in place: the segment BOs re-addressed (`preload_sharded`: the BDs, µs), the
-        preloaded image copied (`preload`) or
-        the checkpoint's image copied into the chain's own W buffers (``path``)."""
+        """A layer's weights and gammas in place: the segment BOs re-addressed (`preload_sharded`: the BDs, µs) or the
+        checkpoint's image copied into the chain's own W buffers (``path``)."""
         if self.sharded_pre is not None and path is None:
             for name in WEIGHT_SEGMENTS:
                 bo, off = self.sharded_pre.at(name, layer)
@@ -541,16 +488,6 @@ class Chain:
         else:
             if self.sharded:
                 raise ValueError("a sharded chain's W are the segment BOs: load_layer(layer) alone")
-            if self.blobs is not None and path is None:
-                img, blob, st = self.blobs.layer(layer)
-                load(self.fused, img, blob, names=("qkv", "o", "gate_up", "down"))
-                prefix = f"layers.{layer}."
-                w = self.model["w"]
-                w["n1"], w["n2"] = st[prefix + "norm1.weight"], st[prefix + "norm2.weight"]
-                w["qkn"], w["knn"] = st[prefix + "q_norm.weight"], st[prefix + "k_norm.weight"]
-                self.layer = layer
-                self._side()
-                return
             if path is None:
                 raise ValueError("a layer's weights: preload the checkpoint first or give its path")
             img, blob = MW.pack_layer(path, layer)

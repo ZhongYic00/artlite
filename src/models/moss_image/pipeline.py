@@ -23,10 +23,10 @@ Memory: the 9B text encoder's 5.3 GB and the DiT's 4.98 GiB of weights do not bo
 runs one under a 16 GB cap), so they load one after the other. The constructor loads the text encoder (the CLI's
 load time: 27.3-28.4 s with the 5.3 GB file's pages read from disk, 6.9 s where the page cache kept them, 87 s
 with the prefill's ELF still to build); ``txt2img`` encodes both branches (0.4-0.5 s; the CLI's text encoder time),
-releases the encoder, builds the DiT (its weights read from ``artlite.settings.MOSS_PACK_CACHE``'s blob: 7.5 s at
-512 x 512, 25.2 s at 1024 x 1024; else the checkpoint's pack), measures the steps (1.54 s a step at 512, 7.22 s at
-1024, the CFG branches merged: the CLI's step time), releases the DiT (before the VAE's 7.8 GiB of images at 1024 px) and decodes (5.7 s at
-512, 25.0 s at 1024; the CLI's VAE time). One image a process; a second ``txt2img`` loads the encoder and the DiT again.
+releases the encoder, builds the DiT (its weights packed at every load: 4.5-15 s for the pack, a pipeline ready in
+15.0 s at 512 x 512), measures the steps (1.54 s a step at 512, 7.22 s at 1024, the CFG branches merged: the CLI's
+step time), releases the DiT (before the VAE's 7.8 GiB of images at 1024 px) and decodes (5.7 s at 512, 25.0 s at
+1024; the CLI's VAE time). One image a process; a second ``txt2img`` loads the encoder and the DiT again.
 
 The image's PNG is the decoder's own bytes, as the reference image was written (``PIL.Image.save``: adaptive filters,
 64 KB IDAT chunks; ``Txt2Img.png``), so the CLI's file is the reference's byte for byte — the 512 x 512 apple's

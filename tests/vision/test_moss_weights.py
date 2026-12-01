@@ -1,10 +1,9 @@
-"""The DiT's weights as the standard pipeline loads them: the virtual GGUF, the images' ``WeightBuffer`` contract and
-the packed bytes against `moss_image.from_file`'s (the checkpoint's real shards).
+"""The DiT's weights as the standard pipeline loads them: the virtual GGUF and the packed bytes against
+`moss_image.from_file`'s (the checkpoint's real shards).
 
-The non-slow tests are the image's arithmetic (no checkpoint): the blob's layout, the images' sizes and the packer's
-row maps (the qkv's ``q | k | v`` rows, the gate up's 8-row ``[gate | hidden]`` interleave). The slow ones are the real
-checkpoint's bytes: every layer's image against `from_file`'s (sha256, the same 130 940 928 B) and the blob's read-back
-into the BOs.
+No file holds the image (`AGENTS.md`: no file holds a copy of the weights), so the pack is the only form: the slow
+tests are the real checkpoint's bytes (every layer's image against `from_file`'s, sha256, the same 130 940 928 B) and
+the pipeline on the pack.
 """
 from __future__ import annotations
 
@@ -48,27 +47,7 @@ def _image_bytes(w: MW.PackedWeights, layer: int) -> np.ndarray:
     return out
 
 
-# ---- the image's arithmetic (no checkpoint) --------------------------------------------------------------------------
-
-
-def test_the_blob_layout_is_the_images_bytes() -> None:
-    """The blob's segments and patch embed: the image's bytes in order, the header alone more, and the images'
-    ``nbytes`` (the ``WeightBuffer`` contract)."""
-    img = MI.MossImage()
-    img.verify()
-    assert img.nbytes == img.size == 130_940_928
-    patch = MI.MossImage().at("patch_embed")[1]
-    assert patch == 3_538_944
-    offsets, patch_at, total = MW._layout(img, P.LAYERS)
-    assert total == MW.HEADER + MI.model_bytes() == MW.HEADER + 5_354_422_272
-    at = MW.HEADER
-    for name, shards in MW.SHARDS:
-        per = -(-P.LAYERS // shards)
-        for shard in range(shards):
-            n = min(P.LAYERS, (shard + 1) * per) - shard * per
-            assert offsets[(name, shard)] == (at, n * img.at(name)[1])
-            at += n * img.at(name)[1]
-    assert patch_at == (at, patch) and at + patch == total
+# ---- the checkpoint --------------------------------------------------------------------------------------------------
 
 
 @pytest.mark.skipif(not os.path.isdir(os.path.expanduser(os.environ.get(CKPT, DEFAULT_CKPT))),
@@ -88,7 +67,7 @@ def test_the_checkpoint_opens_as_the_moss_image_gguf() -> None:
     assert cp.layers == P.LAYERS
 
 
-# ---- the checkpoint's bytes (slow) -----------------------------------------------------------------------------------
+# ---- the checkpoint's bytes, packed (slow) ----------------------------------------------------------------------------
 
 
 @pytest.mark.slow
@@ -97,7 +76,7 @@ def test_the_packed_image_is_the_from_file_bytes() -> None:
     gate up and down segments and the patch embed), and the pack's seconds."""
     path = _checkpoint()
     t0 = time.perf_counter()
-    w = MW.PackedWeights(path, cache_blob=False)
+    w = MW.PackedWeights(path)
     w.join()
     pack = time.perf_counter() - t0
     shas = []
@@ -113,30 +92,6 @@ def test_the_packed_image_is_the_from_file_bytes() -> None:
         assert hashlib.sha256(np.frombuffer(old, np.uint8)).hexdigest() == shas[layer], layer
         del old
     print(f"\n  42 layers: pack {pack:.2f} s, 4.98 GiB, sha256 equal a layer ({shas[0][:16]} ... {shas[-1][:16]})")
-
-
-@pytest.mark.slow
-def test_the_blob_is_read_back_into_the_bos() -> None:
-    """The first pack writes the blob; a later load reads it into the same BOs: the same bytes, and the blob's read
-    seconds against the pack's."""
-    path = _checkpoint()
-    t0 = time.perf_counter()
-    w = MW.PackedWeights(path, cache_blob=True)
-    w.join()
-    first = time.perf_counter() - t0
-    assert w.blob is not None and os.path.isfile(w.blob.file)
-    sha = [hashlib.sha256(_image_bytes(w, layer)).hexdigest() for layer in (0, 21, 41)]
-    file = w.blob.file
-    del w  # (a second pack's BOs would hold 10.7 GB)
-    gc.collect()
-    t0 = time.perf_counter()
-    r = MW.PackedWeights(path, cache_blob=True)
-    r.wait()
-    hit = time.perf_counter() - t0
-    assert r.blob is not None and r.blob.valid
-    assert [hashlib.sha256(_image_bytes(r, layer)).hexdigest() for layer in (0, 21, 41)] == sha
-    print(f"\n  pack + blob write {first:.2f} s; blob hit {hit:.2f} s (read_file's 5.35 GB + the BOs' flush): "
-          f"{os.path.getsize(file):,} B")
 
 
 @pytest.mark.slow

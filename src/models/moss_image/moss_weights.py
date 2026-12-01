@@ -1,5 +1,5 @@
 """The DiT's weights as the standard pipeline loads them: the checkpoint's virtual GGUF into the image, packed by the
-native packer in a background thread, and the packed blob's disk cache.
+native packer in a background thread.
 
 The three pieces `decode.image.TileImage` gives a model's weights are here per image:
 
@@ -16,12 +16,8 @@ the AIE's 32-bit windows) — the source of the four weight segments and the sha
 
 ``PackedWeights`` allocates the five BOs and starts the packing from construction: the caller's Chain / Block
 construction, its designs' compile and the text / head / VAE loads run meanwhile (the packer releases the GIL). Its
-``wait`` is what a dispatch needs; `moss_chain.Chain` and `moss_block.Block` call it themselves.
-
-The packed blob (``~/.cache/artlite/common/moss-image/<key>.packed``, 5.35 GB) is the five segments' bytes then the
-patch embed's, written after the first pack; a later load reads it with ``Buffer.read_file`` (parallel reads,
-non-temporal stores) into the same BOs and flushes them. The key is the checkpoint's files (name, size, modification
-time: ``vision.state``'s rule) under the format's version: a replaced checkpoint packs again.
+``wait`` is what a dispatch needs; `moss_chain.Chain` and `moss_block.Block` call it themselves. Every load packs
+again (4.5-15 s for the 42 layers): no file holds the image, the rule the upstream's `AGENTS.md` states.
 
 Every byte is the one `moss_image`'s packer writes (the same BFP16 tiles, the same row orders): the gate up's 8-row
 ``[gate | hidden]`` interleave and the qkv's ``q | k | v`` rows are the packer's ``rows`` (a row index map over the
@@ -30,14 +26,12 @@ stacked checkpoint tensors), the patch embed's K pads to one 1024-column chunk i
 
 from __future__ import annotations
 
-import hashlib
 import os
-import struct
 import threading
 
 import numpy as np
 
-from artlite import cache, parallel_compile, settings
+from artlite import parallel_compile
 from artlite.operators import bfp16
 
 from . import moss_image as MI
@@ -45,9 +39,6 @@ from . import moss_plan as P
 
 SEGMENTS = ("qkv", "o", "gate_up", "down")  # (the weight segments' image regions, a layer's order)
 SHARDS = (("qkv", 1), ("o", 1), ("gate_up", 2), ("down", 1))  # (a segment's BOs: the gate up's two, 21 layers each)
-FORMAT = 1  # (the packed blob's layout: the images' layout and the packer's bytes)
-MAGIC = b"MOSSIMG1"
-HEADER = 24  # (the blob's ``<8sIIQ``: magic, format, layers, the file's bytes)
 NSB = P.KC // 256  # (a tile's super-blocks: 1024 columns)
 
 
@@ -167,28 +158,6 @@ class PatchImage:
         return True
 
 
-class ModelImage:
-    """The whole model's image in one buffer (the ``WeightBuffer`` contract): the 42 layers' four projections at
-    ``moss_image.model_regions``' offsets, then the shared patch embed. `moss_chain.Blobs` packs it in a thread."""
-
-    def __init__(self, cp: Checkpoint, layers: int = P.LAYERS) -> None:
-        self.cp, self.layers = cp, layers
-        self.layout = MI.model_regions()
-        self.patch_at = self.layout["patch_embed"][0]
-
-    @property
-    def nbytes(self) -> int:
-        return MI.model_bytes()
-
-    def pack(self, out: np.ndarray, *, threads: int = 0) -> bool:
-        """Every layer then the patch embed (the tiles by the native packer; the patch embed's bytes by the host)."""
-        blocks = [self.cp.block(name, layer, self.layout[f"L{layer}.{name}"][0])
-                  for layer in range(self.layers) for name in SEGMENTS]
-        _pack(blocks, out[:self.patch_at], self.cp.files, threads)
-        out[self.patch_at:self.patch_at + self.cp.image.at("patch_embed")[1]] = self.cp.patch_embed()
-        return True  # (the patch embed's region: CPU stores)
-
-
 def pack_layer(path: str, layer: int = 0) -> tuple[MI.MossImage, np.ndarray]:
     """A layer's image and its bytes (the same bytes `moss_image.from_file` writes, by the native packer): the
     single-layer layout (the patch embed, then qkv, o, gate up, down). A checkpoint's one layer, for
@@ -207,92 +176,18 @@ def pack_layer(path: str, layer: int = 0) -> tuple[MI.MossImage, np.ndarray]:
     return img, out
 
 
-# ---- the packed blob's disk cache ------------------------------------------------------------------------------------
-
-
-def blob_key(path: str) -> str:
-    """The packed blob's key: the checkpoint's files (name, size, modification time: ``vision.state``'s rule) and the
-    format's version (no absolute path: a moved checkpoint keeps its blob)."""
-    from artlite import hf_model
-
-    h = hashlib.sha256(f"{MI.GGUF_ARCH} v{FORMAT}".encode())
-    for f in hf_model.model_files(path):
-        st = os.stat(f)
-        h.update(f"{os.path.basename(f)} {st.st_size} {st.st_mtime_ns}\n".encode())
-    return h.hexdigest()
-
-
-def _layout(image: MI.MossImage, layers: int) -> tuple[dict[tuple[str, int], tuple[int, int]], tuple[int, int], int]:
-    """The blob's segments' (file offset, bytes) and the patch embed's, after the header: the segments in the BOs'
-    order, each shard's bytes consecutive."""
-    offsets: dict[tuple[str, int], tuple[int, int]] = {}
-    at = HEADER
-    for name, shards in SHARDS:
-        per = -(-layers // shards)
-        for shard in range(shards):
-            n = min(layers, (shard + 1) * per) - shard * per
-            offsets[(name, shard)] = (at, n * image.at(name)[1])
-            at += n * image.at(name)[1]
-    patch = (at, image.at("patch_embed")[1])
-    at += patch[1]
-    return offsets, patch, at
-
-
-class Blob:
-    """A checkpoint's packed blob: its file, the segments' and the patch embed's (offset, bytes), and whether the file
-    holds this layout (its size and header)."""
-
-    def __init__(self, path: str, image: MI.MossImage, layers: int = P.LAYERS, *, cache_dir: str | None = None):
-        self.key = blob_key(path)
-        self.file = os.path.join(cache_dir or cache.common("moss-image"), f"{self.key}.packed")
-        self.offsets, self.patch, self.total = _layout(image, layers)
-        self.layers = layers
-        self.valid = self._check()
-
-    def _check(self) -> bool:
-        try:
-            if os.path.getsize(self.file) != self.total:
-                return False
-            with open(self.file, "rb") as f:
-                head = f.read(HEADER)
-        except OSError:
-            return False
-        magic, version, layers, total = struct.unpack("<8sIIQ", head)
-        return magic == MAGIC and version == FORMAT and layers == self.layers and total == self.total
-
-    def write(self, bos: dict[str, list[object]], patch: np.ndarray) -> None:
-        """Write the BOs' bytes (the header, the segments in the layout's order, then the patch embed) through a
-        temporary file renamed into place (a killed writer leaves only its ``.tmp``)."""
-        tmp = f"{self.file}.{os.getpid()}.{threading.get_ident()}.tmp"
-        try:
-            os.makedirs(os.path.dirname(self.file), exist_ok=True)
-            with open(tmp, "wb") as f:
-                f.write(struct.pack("<8sIIQ", MAGIC, FORMAT, self.layers, self.total))
-                f.writelines(bos[name][shard].map() for name, shard in self.offsets)
-                f.write(patch)
-            os.replace(tmp, self.file)
-        except BaseException:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
-
-
 # ---- the five weight segments' BOs -----------------------------------------------------------------------------------
 
 
 class PackedWeights:
-    """The checkpoint's image in the weight segments' BOs, packed in a background thread (or read from the blob), and
-    the layer norms: what `moss_chain.Sharded` hands the chain's and the block's layer programs (``at``: a layer's
-    (BO, byte offset))."""
+    """The checkpoint's image in the weight segments' BOs, packed in a background thread, and the layer norms: what
+    `moss_chain.Sharded` hands the chain's and the block's layer programs (``at``: a layer's (BO, byte offset))."""
 
     SHARDS = SHARDS
 
-    def __init__(self, path: str, image: MI.MossImage | None = None, layers: int = P.LAYERS, *, threads: int = 0,
-                 cache_blob: bool | None = None) -> None:
-        """``threads``: the packer's (0: one per physical core); ``cache_blob``: the disk cache (None: the
-        ``ARTLITE_MOSS_PACK_CACHE`` switch)."""
+    def __init__(self, path: str, image: MI.MossImage | None = None, layers: int = P.LAYERS, *,
+                 threads: int = 0) -> None:
+        """``threads``: the packer's (0: one per physical core)."""
         import artlite
 
         self.path = os.path.expanduser(path)
@@ -306,8 +201,6 @@ class PackedWeights:
                     for name, n in SHARDS}
         self.gammas = [MI.layer_norms(self.path, layer) for layer in range(layers)]
         self.threads = threads
-        on = settings.MOSS_PACK_CACHE.get() if cache_blob is None else cache_blob
-        self.blob = Blob(self.path, self.image, layers) if on else None
         self._patch: np.ndarray | None = None
         self._error: BaseException | None = None
         self._ready = threading.Event()  # (the patch embed and the segments are in their BOs)
@@ -318,9 +211,6 @@ class PackedWeights:
     def _run(self) -> None:
         try:
             parallel_compile.no_device()  # (planning mode: PlanStop, raised by Device())
-            if self.blob is not None and self.blob.valid:
-                self._read_blob()
-                return
             patch = PatchImage(self.cp)
             out = np.zeros(patch.nbytes, np.uint8)
             patch.pack(out)
@@ -331,29 +221,11 @@ class PackedWeights:
                     image = SegmentImage(self.cp, name, shard, n, self.layers)
                     image.pack(self.bos[name][shard].map(), threads=self.threads)
             self._ready.set()
-            if self.blob is not None:
-                try:
-                    self.blob.write(self.bos, self._patch)
-                except OSError:  # (a full or read-only cache: the pack stands)
-                    pass
         except BaseException as e:  # noqa: BLE001 (raised by wait() and patch())
             self._error = e
         finally:
             self._ready.set()
             self._patch_ready.set()
-
-    def _read_blob(self) -> None:
-        """The blob into the BOs (``read_file``: parallel reads, non-temporal stores) and the patch embed's bytes."""
-        patch_at = self.blob.patch[0]
-        self._patch = np.fromfile(self.blob.file, np.uint8, count=self.blob.patch[1], offset=patch_at)
-        self._patch_ready.set()
-        for name, n in SHARDS:
-            for shard in range(n):
-                off, nbytes = self.blob.offsets[(name, shard)]
-                bo = self.bos[name][shard]
-                bo.read_file(self.blob.file, 0, off, nbytes)
-                bo.sync_to_device()
-        self._ready.set()
 
     @property
     def patch(self) -> np.ndarray:
@@ -370,13 +242,13 @@ class PackedWeights:
         return self.bos[name][layer // per], (layer % per) * self.sizes[name]
 
     def wait(self) -> None:
-        """Until every layer's image is in its BO (the blob's write may still run)."""
+        """Until every layer's image is in its BO."""
         self._ready.wait()
         if self._error is not None:
             raise self._error
 
     def join(self) -> None:
-        """Until the thread is done (the pack, and the blob's write when it wrote one)."""
+        """Until the thread is done (the pack)."""
         self._thread.join()
         if self._error is not None:
             raise self._error
