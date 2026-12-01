@@ -17,13 +17,14 @@ import numpy as np
 import pytest
 
 from artlite import hf_model
-from artlite.vision import moss_image as MI
-from artlite.vision import moss_pipeline as MP
-from artlite.vision import moss_plan as P
-from artlite.vision import moss_weights as MW
+from artlite.model_config import model_path
+from models.moss_image import moss_image as MI
+from models.moss_image import moss_pipeline as MP
+from models.moss_image import moss_plan as P
+from models.moss_image import moss_weights as MW
 
 CKPT = "MOSS_IMAGE_CKPT"
-DEFAULT_CKPT = "~/.artlite/models/OpenMOSS-Team/MOSS-Image-SFT/transformer"
+DEFAULT_CKPT = model_path("OpenMOSS-Team/MOSS-Image-SFT/transformer")
 
 
 def _checkpoint() -> str:

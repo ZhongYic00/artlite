@@ -427,7 +427,7 @@ class GemmQOperator(ArtcOperator):
 
     def gate_bytes(self, gate: np.ndarray) -> np.ndarray:
         """(a gated GEMM) The gate argument's bf16 values (``gate_n``): the per-output-channel gate ``gate`` (the
-        op's ``N`` channels; a DiT's AdaLN gate, ``vision.moss_plan.gate_slot``), each column's own channels placed
+        op's ``N`` channels; a DiT's AdaLN gate, ``models.moss_image.moss_plan.gate_slot``), each column's own channels placed
         at the front of its B object (``Dataflow.gate_map``), the pads zero. Write this once per step."""
         assert self.gate, "not a gated GEMM"
         gate = np.asarray(gate, np.float32)

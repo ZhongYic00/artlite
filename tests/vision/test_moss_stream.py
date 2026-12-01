@@ -1,7 +1,7 @@
-"""`artlite.vision.moss_stream` and `moss_pipeline`'s host parts: the text projection and the head against the
+"""`models.moss_image.moss_stream` and `moss_pipeline`'s host parts: the text projection and the head against the
 checkpoint's own torch modules (bf16, the official arithmetic), the step's modulations, and the scheduler's sigmas.
 
-The checkpoint is the exported transformer directory (~/.artlite/models/OpenMOSS-Team/MOSS-Image-SFT/transformer,
+The checkpoint is the exported transformer directory (``model_path("OpenMOSS-Team/MOSS-Image-SFT/transformer")``,
 MOSS_IMAGE_CKPT): the checkpoint tests skip when it is absent. The scheduler's numbers are pinned (the official
 ``MOSSImageScheduler`` -> ``FlowMatchEulerDiscreteScheduler`` on the snapped training grid; a change of the snap or
 the order breaks the pin rather than passing silently).
@@ -14,16 +14,16 @@ import numpy as np
 import pytest
 import torch
 
+from artlite.model_config import model_path
 from artlite.vision import adaln
-from artlite.vision import moss_chain as MC
-from artlite.vision import moss_pipeline as MP
-from artlite.vision import moss_plan as P
-from artlite.vision import moss_stream as ST
+from models.moss_image import moss_chain as MC
+from models.moss_image import moss_pipeline as MP
+from models.moss_image import moss_plan as P
+from models.moss_image import moss_stream as ST
 
 from . import moss_ref as R
 
-CKPT = os.environ.get("MOSS_IMAGE_CKPT",
-                      os.path.expanduser("~/.artlite/models/OpenMOSS-Team/MOSS-Image-SFT/transformer"))
+CKPT = os.environ.get("MOSS_IMAGE_CKPT", model_path("OpenMOSS-Team/MOSS-Image-SFT/transformer"))
 SHARDS = tuple(f"diffusion_pytorch_model-0000{i}-of-00003.safetensors" for i in (1, 2, 3))
 
 

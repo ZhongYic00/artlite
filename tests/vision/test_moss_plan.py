@@ -1,7 +1,7 @@
-"""`artlite.vision.moss_plan`: the DiT's projections against the prefill GEMM's tiling (a host plan, no weights)."""
+"""`models.moss_image.moss_plan`: the DiT's projections against the prefill GEMM's tiling (a host plan, no weights)."""
 from __future__ import annotations
 
-from artlite.vision import moss_plan as P
+from models.moss_image import moss_plan as P
 
 
 def test_the_prefill_tiling_of_the_dit_s_projection_ends() -> None:
@@ -33,7 +33,7 @@ def test_the_step_s_runtime_pieces() -> None:
     import numpy as np
 
     from artlite.vision import adaln
-    from artlite.vision import moss_plan as P
+    from models.moss_image import moss_plan as P
 
     rng = np.random.default_rng(3)
     gate = rng.normal(0, 1, P.D_MODEL)

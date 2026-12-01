@@ -1,4 +1,4 @@
-"""The DiT's head on the NPU (`artlite.vision.moss_head`): the image's walk, the one item's arithmetic against the host
+"""The DiT's head on the NPU (`models.moss_image.moss_head`): the image's walk, the one item's arithmetic against the host
 head (`moss_stream.Head`), and the prompt's modulations read once (`moss_chain.modulations`).
 
 The host head is the official arithmetic (bf16 operands, fp32 accumulate, one bf16 rounding: `test_moss_stream` judges it
@@ -14,12 +14,12 @@ from ml_dtypes import bfloat16 as mlbf
 
 from artlite.operators import bfp16
 from artlite.vision import adaln
-from artlite.vision import moss_chain as MC
-from artlite.vision import moss_head as MH
-from artlite.vision import moss_image as MIM
-from artlite.vision import moss_pipeline as MP
-from artlite.vision import moss_plan as P
-from artlite.vision import moss_stream as ST
+from models.moss_image import moss_chain as MC
+from models.moss_image import moss_head as MH
+from models.moss_image import moss_image as MIM
+from models.moss_image import moss_pipeline as MP
+from models.moss_image import moss_plan as P
+from models.moss_image import moss_stream as ST
 
 from .test_moss_stream import _checkpoint
 

@@ -1,4 +1,4 @@
-"""`artlite.vision.moss_driver`: the block's dispatch arguments from the image's regions (host only).
+"""`models.moss_image.moss_driver`: the block's dispatch arguments from the image's regions (host only).
 
 The chain's seven segments, their spans in the token stream (bf16 element offsets: the latents' panels, the patch
 embed's C, the norms' panels, the qkv's q | k | v rows, the attention's panels, the o's rows and residual, the gate
@@ -7,9 +7,9 @@ and each projection's W against the image's regions.
 """
 from __future__ import annotations
 
-from artlite.vision import moss_driver as DR
-from artlite.vision import moss_image as MI
-from artlite.vision import moss_plan as P
+from models.moss_image import moss_driver as DR
+from models.moss_image import moss_image as MI
+from models.moss_image import moss_plan as P
 
 T = 512
 

@@ -2,7 +2,7 @@
 padded BFP16 image byte for byte (an independent reader + packer as the reference), the official block's situ order
 checked on real weights, and the full 42-block model's small forward (2 x 2 latents, 8 text tokens).
 
-The checkpoint is the exported transformer directory (~/.artlite/models/OpenMOSS-Team/MOSS-Image-SFT/transformer,
+The checkpoint is the exported transformer directory (``model_path("OpenMOSS-Team/MOSS-Image-SFT/transformer")``,
 override with MOSS_IMAGE_CKPT): the slow tests skip when it is absent. The synthetic default path's bytes are pinned,
 so any change of `MossImage`'s layout breaks that test rather than passing silently.
 """
@@ -16,17 +16,17 @@ import pytest
 import torch
 from ml_dtypes import bfloat16 as mlbf
 
+from artlite.model_config import model_path
 from artlite.operators import bfp16
 from artlite.vision import adaln
-from artlite.vision import dit_chain as C
-from artlite.vision import moss_chain as MC
-from artlite.vision import moss_image as MI
-from artlite.vision import moss_plan as P
+from models.moss_image import dit_chain as C
+from models.moss_image import moss_chain as MC
+from models.moss_image import moss_image as MI
+from models.moss_image import moss_plan as P
 
 from . import moss_ref as R
 
-CKPT = os.environ.get("MOSS_IMAGE_CKPT",
-                      os.path.expanduser("~/.artlite/models/OpenMOSS-Team/MOSS-Image-SFT/transformer"))
+CKPT = os.environ.get("MOSS_IMAGE_CKPT", model_path("OpenMOSS-Team/MOSS-Image-SFT/transformer"))
 SHARDS = tuple(f"diffusion_pytorch_model-0000{i}-of-00003.safetensors" for i in (1, 2, 3))
 LAYER = "layers.0.proj."
 WEIGHT_NAMES = ("video_embedder.weight", LAYER + "q.weight", LAYER + "k.weight", LAYER + "v.weight",

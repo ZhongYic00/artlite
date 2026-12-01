@@ -32,10 +32,11 @@ from collections.abc import Iterable
 
 import numpy as np
 
-from ..operators import bfp16
+from artlite.operators import bfp16
+from artlite.vision.weights.algebra import Wt
+from artlite.vision.weights.files import safetensors as read_safetensors
+
 from . import moss_plan as P
-from .weights.algebra import Wt
-from .weights.files import safetensors as read_safetensors
 
 GGUF_ARCH = "moss_image"  # (the checkpoint's virtual GGUF architecture: ``hf_model.open_weights``)
 GGUF_RENAME = ("layers.", "blk.")  # (the checkpoint's block tensors' GGUF names: ``layers.L.x`` -> ``blk.L.x``)
@@ -160,7 +161,9 @@ def open_checkpoint(path: str) -> object:
     """The DiT's checkpoint directory as its virtual GGUF file (``hf_model.open_weights``: architecture
     ``moss_image``), opened once per process and directory: the images' packer reads the tensors, and the runtime-side
     reads (``checkpoint_tensors``) take theirs, from the same memory maps."""
-    from ..hf_model import open_weights  # (the checkpoint's adapter: imported where a DiT is opened, not by `artlite`)
+    from artlite.hf_model import (
+        open_weights,  # (the checkpoint's adapter: imported where a DiT is opened, not by `artlite`)
+    )
 
     root = os.path.expanduser(path)
     if not os.path.isdir(root):

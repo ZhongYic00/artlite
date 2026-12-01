@@ -31,14 +31,14 @@ import time
 
 import numpy as np
 
-from ..decode import attn256 as AT
-from ..decode import gemv
-from ..decode import kv as KV
-from ..decode import protocol as PR
-from ..decode.attn256_design import Attn256DecodeOperator
-from ..model_config import QwenConfig
-from ..operators.design import COLS
-from ..overlay import OverlayDevice, Sequence, Transaction
+from artlite.decode import attn256 as AT
+from artlite.decode import gemv
+from artlite.decode import kv as KV
+from artlite.decode import protocol as PR
+from artlite.decode.attn256_design import Attn256DecodeOperator
+from artlite.model_config import QwenConfig
+from artlite.operators.design import COLS
+from artlite.overlay import OverlayDevice, Sequence, Transaction
 
 DM, HEADS, HD = 3072, 24, 128
 ROT = 64

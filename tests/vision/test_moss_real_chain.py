@@ -7,7 +7,7 @@ The chain is 512 tokens (its T: the compiled GEMMs' M and the chunk attention's 
 the chain's. The patch embed's bias is the host's (`Chain.biased`: the official `video_embedder` is a Linear with one,
 the block's four `proj` Linears are not).
 
-The checkpoint is the exported transformer directory (~/.artlite/models/OpenMOSS-Team/MOSS-Image-SFT/transformer,
+The checkpoint is the exported transformer directory (``model_path("OpenMOSS-Team/MOSS-Image-SFT/transformer")``,
 MOSS_IMAGE_CKPT): the tests skip when it is absent. Gates: every segment rel-L2 <= 2e-2, cos >= 0.999; the block's
 output cos >= 0.999; the 42-block forward finite. The ms of the block's segments (the ELF call alone and the step:
 hand-off + dispatch + read-back) and of the 42-block walk (one pass a layer, the host's weight swap measured
@@ -26,8 +26,9 @@ import numpy as np
 import pytest
 import torch
 
-from artlite.vision import moss_chain as MC
-from artlite.vision import moss_plan as P
+from artlite.model_config import model_path
+from models.moss_image import moss_chain as MC
+from models.moss_image import moss_plan as P
 
 from ..numerics import rel_native
 from . import moss_ref as R
@@ -37,7 +38,7 @@ pytestmark = pytest.mark.slow
 T = MC.TOKENS
 LAYERS = P.LAYERS
 CKPT = "MOSS_IMAGE_CKPT"  # (the environment override of the exported transformer directory)
-DEFAULT_CKPT = "~/.artlite/models/OpenMOSS-Team/MOSS-Image-SFT/transformer"
+DEFAULT_CKPT = model_path("OpenMOSS-Team/MOSS-Image-SFT/transformer")
 SHARDS = tuple(f"diffusion_pytorch_model-0000{i}-of-00003.safetensors" for i in (1, 2, 3))
 LAYER = "layers.0.proj."
 BLOCK_NAMES = tuple(LAYER + n for n in ("q.weight", "k.weight", "v.weight", "o.weight", "ffn_up_gate.weight",

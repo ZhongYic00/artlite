@@ -7,7 +7,7 @@ time MLP, the per-head RMSNorm (eps 1e-6), the rotate-half attention over SDPA, 
 per-8-row-block ``[up | gate]`` interleaving of the block image (`moss_image`'s convention).
 
 The checkpoint reader and the byte packer are deliberately *independent* of the production loader
-(`artlite.vision.moss_image.from_file`): the reader parses safetensors shards itself (a BF16 tensor's uint16 bits
+(`models.moss_image.moss_image.from_file`): the reader parses safetensors shards itself (a BF16 tensor's uint16 bits
 viewed as torch.bfloat16), and `image_bytes` walks the documented image layout with its own BFP16 encoder instead of
 `artlite.operators.bfp16`. A test comparing the two outputs byte for byte therefore checks the mapping, the row
 orders, the tile walk and the rounding, not one implementation against itself.
@@ -25,7 +25,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from artlite.vision import moss_plan as P
+from models.moss_image import moss_plan as P
 
 _KINDS = {"F32": (np.float32, torch.float32), "F16": (np.float16, torch.float16), "BF16": (np.uint16, torch.bfloat16)}
 

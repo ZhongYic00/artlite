@@ -13,9 +13,9 @@ from ml_dtypes import bfloat16 as mlbf
 from artlite.gemm.gemm_q import GemmQOperator
 from artlite.operators import bfp16
 from artlite.operators.fused.operator import FusedOperator
-from artlite.vision import dit_chain as C
-from artlite.vision import moss_image as MI
-from artlite.vision import moss_plan as P
+from models.moss_image import dit_chain as C
+from models.moss_image import moss_image as MI
+from models.moss_image import moss_plan as P
 
 from ..numerics import rel_native
 

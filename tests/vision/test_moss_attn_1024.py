@@ -18,9 +18,9 @@ from ml_dtypes import bfloat16
 
 from artlite.operators import bfp16
 from artlite.operators.fused import Library
-from artlite.vision import moss_attn as MA
-from artlite.vision import moss_attn_chunk as CA
-from artlite.vision import moss_stream as ST
+from models.moss_image import moss_attn as MA
+from models.moss_image import moss_attn_chunk as CA
+from models.moss_image import moss_stream as ST
 
 from ..numerics import rel_native
 

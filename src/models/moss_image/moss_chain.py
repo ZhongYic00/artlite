@@ -35,12 +35,13 @@ from collections.abc import Iterable
 import numpy as np
 from ml_dtypes import bfloat16 as mlbf
 
-from .. import parallel_compile
-from ..gemm.gemm_q import GemmQOperator
-from ..operators import bfp16
-from ..operators.fused.operator import FusedOperator
-from ..prefill.norm.prefill_norm import PrefillNormOperator
-from . import adaln
+from artlite import parallel_compile
+from artlite.gemm.gemm_q import GemmQOperator
+from artlite.operators import bfp16
+from artlite.operators.fused.operator import FusedOperator
+from artlite.prefill.norm.prefill_norm import PrefillNormOperator
+from artlite.vision import adaln
+
 from . import moss_attn as MA
 from . import moss_attn_chunk as Ca
 from . import moss_image as MI
@@ -409,7 +410,7 @@ class Blobs:
     ``WeightBuffer``'s thread (`moss_weights.ModelImage`: the whole model's image, layer-major), and `layer` cuts it."""
 
     def __init__(self, path: str, layers: int = P.LAYERS) -> None:
-        from ..overlay import WeightBuffer
+        from artlite.overlay import WeightBuffer
 
         self.path, self.layers = path, layers
         self.cp = MW.Checkpoint(path)

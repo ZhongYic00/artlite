@@ -30,7 +30,8 @@ import time
 import numpy as np
 import pytest
 
-from artlite.vision import moss_pipeline as MP
+from artlite.model_config import model_path
+from models.moss_image import moss_pipeline as MP
 
 from .test_moss_stream import _checkpoint
 
@@ -38,6 +39,7 @@ pytestmark = pytest.mark.slow
 
 SIZE = 1024
 TEXT_PAD = 64
+VAE_DIR = model_path("OpenMOSS-Team/MOSS-Image-SFT/vae")
 PROMPT = "A red apple on a wooden table, soft daylight, photorealistic"
 
 
@@ -62,8 +64,8 @@ def test_the_1024_image() -> None:
         pytest.skip("MOSS_IMAGE_TEXT: no text encoder rows (text_pos.npy / text_neg.npy)")
     if not out:
         pytest.skip("MOSS_IMAGE_OUT: no output directory")
-    if not os.path.isdir(MP.VAE_DIR):
-        pytest.skip(f"{MP.VAE_DIR}: the VAE's directory is absent")
+    if not os.path.isdir(VAE_DIR):
+        pytest.skip(f"{VAE_DIR}: the VAE's directory is absent")
     steps = int(os.environ.get("MOSS_IMAGE_STEPS", "8"))
     block = os.environ.get("MOSS_IMAGE_BLOCK", "m2")
     text_s = float(os.environ.get("MOSS_IMAGE_TEXT_S", "0"))
@@ -72,7 +74,8 @@ def test_the_1024_image() -> None:
     print(f"\n1024 x 1024: {steps} steps, CFG {MP.GUIDANCE}, negative skips {MP.SKIP_LAYERS}; block {block}; "
           f"text rows {pos.shape} / {neg.shape}")
     t0 = time.perf_counter()
-    pipe = MP.ImagePipeline(path, height=SIZE, width=SIZE, steps=steps, text_pad=TEXT_PAD, vae="npu", block=block)
+    pipe = MP.ImagePipeline(path, height=SIZE, width=SIZE, steps=steps, text_pad=TEXT_PAD, vae="npu",
+                            vae_dir=VAE_DIR, block=block)
     t_pre = time.perf_counter() - t0
     print(f"  pipeline: {t_pre:.1f} s (preloaded {pipe.preload_bytes() / 2**30:.2f} GiB), joint {pipe.tokens} tokens "
           f"as the attention's parts {pipe.parts}")

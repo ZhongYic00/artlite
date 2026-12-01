@@ -1,4 +1,4 @@
-"""M2a: the DiT block as one library ELF (``vision.moss_block``): its operators, its program, and (slow) one dispatch
+"""M2a: the DiT block as one library ELF (``models.moss_image.moss_block``): its operators, its program, and (slow) one dispatch
 against the eight-segment host-dispatch chain.
 
 The offline part needs no device and no checkpoint; the slow part is the same gate as ``test_moss_real_chain``'s layer 0,
@@ -10,8 +10,8 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from artlite.vision import moss_block as MB
-from artlite.vision import moss_plan as P
+from models.moss_image import moss_block as MB
+from models.moss_image import moss_plan as P
 
 
 def test_the_block_is_twelve_designs_over_thirteen_items() -> None:

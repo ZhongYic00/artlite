@@ -8,7 +8,7 @@ a text encoder of ``Qwen3_5Model``'s class that the checkpoint ships no weights 
 with the Qwen3.5-9B GGUF file (``models.qwen35``: ``Qwen.outputs``'s output-normed rows), the text rows the official
 pipeline's 9B gives.
 
-The arithmetic is `artlite.vision.moss_pipeline`'s: the frame's patch rows and the prompt's text rows are one joint
+The arithmetic is `models.moss_image.moss_pipeline`'s: the frame's patch rows and the prompt's text rows are one joint
 sequence the attention runs (the text padded to 64 rows, its real rows only visible to it), the 42 blocks with the
 classifier-free guidance's two branches merged into one forward a step (``block="cfg"``: the positive branch's rows
 first, each branch its own key window, the negative branch's block 22 skipped), the official Euler update fp32, and
@@ -147,7 +147,7 @@ class MossBackend:
         self.dit = os.path.join(path, "transformer")
         self.vae = os.path.join(path, "vae")
         self.text_encoder = TextEncoder9B(text_model)  # (the pipeline's load time)
-        self.pipe = None  # (``artlite.vision.moss_pipeline.ImagePipeline`` while a request runs)
+        self.pipe = None  # (``models.moss_image.moss_pipeline.ImagePipeline`` while a request runs)
         self.t_build = 0.0  # (its seconds, the last request's)
 
     def encode(self, prompt: str, negative_prompt: str) -> tuple[np.ndarray, np.ndarray]:
@@ -162,12 +162,12 @@ class MossBackend:
         """The DiT's build (reported on stderr: its seconds are no sampling step's), the ``steps`` of the CFG Euler,
         then the latents (1, 128, H / 16, W / 16) fp32. The DiT is released at the end: the VAE's images have the memory
         to themselves."""
-        from artlite.vision import moss_pipeline as MP
+        from . import moss_pipeline as MP
 
         pad = max(TEXT_PAD, TEXT_PAD * math.ceil(max(len(positive), len(negative)) / TEXT_PAD))
         t0 = time.perf_counter()
         pipe = MP.ImagePipeline(self.dit, height=height, width=width, steps=steps, guidance=guidance, text_pad=pad,
-                                vae="npu", block="cfg")
+                                vae="npu", vae_dir=self.vae, block="cfg")
         self.t_build = time.perf_counter() - t0
         self.pipe = pipe
         sys.stderr.write(f"MOSS-Image: the DiT built in {self.t_build:.1f} s: {pipe.tokens} joint rows ({pipe.video} "

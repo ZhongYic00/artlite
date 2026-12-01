@@ -13,8 +13,8 @@ host fallback is softmax attention over the bfp16 operands, the operator's own r
 import numpy as np
 from ml_dtypes import bfloat16 as mlbf
 
-from . import adaln
-from . import layout as L
+from artlite.vision import adaln
+from artlite.vision import layout as L
 
 DM, DP = 3072, 3200
 FM, FP = 8192, 8240

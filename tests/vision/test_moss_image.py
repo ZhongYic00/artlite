@@ -1,11 +1,11 @@
-"""`artlite.vision.moss_image`: the DiT block's weights packed as the prefill GEMMs' BFP16 tiles (synthetic weights)."""
+"""`models.moss_image.moss_image`: the DiT block's weights packed as the prefill GEMMs' BFP16 tiles (synthetic weights)."""
 from __future__ import annotations
 
 import numpy as np
 from ml_dtypes import bfloat16 as mlbf
 
-from artlite.vision import moss_image as I
-from artlite.vision import moss_plan as P
+from models.moss_image import moss_image as I
+from models.moss_image import moss_plan as P
 
 
 def _weights(scale: float = 0.02) -> dict[str, np.ndarray]:
@@ -55,9 +55,9 @@ def test_the_whole_model_s_regions() -> None:
     """The whole model's image: 42 layers of four weight-bearing projections (the block's qkv / o / gate_up / down) and
     one shared patch embed — the offsets contiguous (no overlap), the sizes the block's, and the total the arithmetic
     that separates §42's block figure (the patch embed counted once per block) from the model's (it is shared)."""
-    from artlite.vision import moss_plan as P
+    from models.moss_image import moss_plan as P
 
-    regions = __import__("artlite.vision.moss_image", fromlist=["model_regions"]).model_regions()
+    regions = __import__("models.moss_image.moss_image", fromlist=["model_regions"]).model_regions()
     assert len(regions) == P.LAYERS * 4 + 1 == 169
     keys = [k for k in regions if k != "patch_embed"]
     assert keys[0] == "L0.qkv" and keys[-1] == f"L{P.LAYERS - 1}.down"
@@ -67,7 +67,7 @@ def test_the_whole_model_s_regions() -> None:
         assert off >= (ends[-1] if ends else 0), k
         assert off % I.ALIGN == 0
         ends.append(off + size)
-    total = __import__("artlite.vision.moss_image", fromlist=["model_bytes"]).model_bytes()
+    total = __import__("models.moss_image.moss_image", fromlist=["model_bytes"]).model_bytes()
     block = I.MossImage()
     per = {n: sz for n, (o, sz) in block.regions.items()}
     want = sum(P.LAYERS * per[n] for n in ("qkv", "o", "gate_up", "down")) + per["patch_embed"]

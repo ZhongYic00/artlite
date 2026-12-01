@@ -14,7 +14,7 @@ import numpy as np
 import torch
 
 from artlite.vision import adaln
-from artlite.vision.dit_chain import (
+from models.moss_image.dit_chain import (
     DM,
     DP,
     FM,

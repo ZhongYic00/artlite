@@ -33,7 +33,7 @@ The sequence is the model's: one chunk of ``H/16 * W/16`` video rows plus the te
 whole chunk; its designs hold 64-query passes, 64 of them (4096 rows), and its prep's G fill takes a shim tile's 16
 BDs at 2048 rows: a 1024 x 1024 frame's 4096 video rows and the text's 64 run as attention parts of at most 2048 rows
 (``moss_attn_chunk.parts``: three preps, 2048, 2048 and the text's 64), each part a dispatch of the block's program.
-This pipeline draws 512 x 512 (`T` 1088 with 64 text rows) and 1024 x 1024 (`T` 4160), and `models.moss.vae.NpuVae`
+This pipeline draws 512 x 512 (`T` 1088 with 64 text rows) and 1024 x 1024 (`T` 4160), and `models.moss_image.vae.NpuVae`
 decodes both (`vae="npu"`: one decoder a size, its levels by the latents' 64 or 128 px image).
 
 ``block="cfg"`` and the parts compose (``block="cfg"`` at 1024 x 1024: a branch's 4160 rows as its parts, two
@@ -45,7 +45,6 @@ from __future__ import annotations
 import gc
 import time
 from collections.abc import Callable
-from pathlib import Path
 
 import numpy as np
 
@@ -66,7 +65,6 @@ SKIP_LAYERS = (22,)  # (the negative branch's skipped block, zero-based)
 SHIFT = 5.0  # (the scheduler config's shift)
 TRAINING_SHIFT = 1.0
 TOTAL_TIMESTEPS = 1000
-VAE_DIR = str(Path.home() / ".artlite/models/OpenMOSS-Team/MOSS-Image-SFT/vae")
 
 
 # ---- the scheduler (the official MOSSImageScheduler -> FlowMatchEulerDiscreteScheduler, fp32 numpy) ----------------
@@ -124,7 +122,7 @@ class ImagePipeline:
 
     ``vae="cpu"`` (the default) leaves the latents to the official CPU decoder (``tests/vision/moss_vae.py`` in an
     environment with torch, as the first image's run did); ``vae="npu"`` decodes them in this process with
-    ``models.moss.vae.NpuVae`` on a ``VisionDevice`` (the pipeline's own, shared by every decode; the DiT's segments
+    ``models.moss_image.vae.NpuVae`` on a ``VisionDevice`` (the pipeline's own, shared by every decode; the DiT's segments
     run on their ``artlite.Device`` contexts, so this is a second context)."""
 
     def __init__(self, path: str, *, height: int = 512, width: int = 512, steps: int = STEPS,
@@ -138,7 +136,9 @@ class ImagePipeline:
         other loads run; ``block="cfg"``: the same). ``block``: the DiT's path:
         "chain" (the seven segments' host-dispatched chain, the default), "m2" (``moss_block``'s one dispatch a layer)
         or "cfg" (the two CFG branches in **one** chunk of ``2 * branch`` rows, one forward: ``forward_cfg``).
-        ``vae``: "cpu" (the latents are decoded out of process, the reference) or "npu" (``load_vae`` / ``decode``).
+        ``vae``: "cpu" (the latents are decoded out of process, the reference) or "npu" (``load_vae`` / ``decode``;
+        ``vae_dir``: the checkpoint's ``vae/`` directory, the model's pipeline passes it and this module spells
+        no model path).
         ``npu``: a device the decoder runs on instead of the pipeline's own (tests restore one). ``chunk``: the m2
         Block's GEMM token chunk (``moss_block.Block``; ``moss_chain.CHUNK_PLANS``: 448 for a 1024 x 1024 frame's
         4 160 rows, 384 for 512 x 512's 1 088; the default ``moss_block.CHUNK`` 256 is the shipped path). ``qb``: the
@@ -160,9 +160,12 @@ class ImagePipeline:
         self.steps, self.guidance, self.skip_layers = steps, guidance, tuple(skip_layers)
         assert vae in ("cpu", "npu"), vae
         self.vae = vae
-        self.vae_dir = vae_dir or VAE_DIR
+        if vae == "npu" and vae_dir is None:
+            raise ValueError("vae='npu' needs vae_dir: the checkpoint's vae/ directory, which only the model's "
+                             "pipeline knows (no path is spelled here)")
+        self.vae_dir = vae_dir
         self.npu = npu  # (the VAE's VisionDevice: made at the first ``load_vae`` unless given)
-        self._decoder = None  # (models.moss.vae.NpuVae)
+        self._decoder = None  # (models.moss_image.vae.NpuVae)
         # (the DiT's image into the weight segments' BOs from construction: its pack -- or the blob's read -- runs while
         # this constructor loads the runtime-side weights, the text projection and the head, and the chain compiles)
         self.weights = MW.PackedWeights(path) if preload else None
@@ -368,10 +371,10 @@ class ImagePipeline:
                                f"(tests/vision/moss_vae.py); build the pipeline with vae='npu'")
         t0 = time.perf_counter()
         if self._decoder is None:
-            from models.moss import vae as V
+            from . import vae as V
 
             if self.npu is None:
-                from .device import VisionDevice
+                from artlite.vision.device import VisionDevice
 
                 self.npu = VisionDevice()
                 self.npu.warm()
@@ -382,7 +385,7 @@ class ImagePipeline:
 
     def decode(self, latents: np.ndarray, *, out_png: str | None = None) -> np.ndarray:
         """The pipeline's latents (1, 128, H / 16, W / 16) -> the image (1, 3, H, W) fp32 in [0, 1] on the NPU (one
-        dispatch of ``models.moss.vae``: the BatchNorm undone and the 2 x 2 patch unpacked by its host side); the PNG
+        dispatch of ``models.moss_image.vae``: the BatchNorm undone and the 2 x 2 patch unpacked by its host side); the PNG
         written at ``out_png``, and the decode's seconds in ``timings["vae_decode"]``."""
         if self.vae != "npu":
             raise RuntimeError(f"vae={self.vae!r}: the CPU decoder is the reference out of process "

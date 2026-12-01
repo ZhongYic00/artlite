@@ -22,8 +22,8 @@ import time
 import numpy as np
 import pytest
 
-from artlite.vision import moss_image as MI
-from artlite.vision import moss_pipeline as MP
+from models.moss_image import moss_image as MI
+from models.moss_image import moss_pipeline as MP
 
 from .test_moss_stream import _checkpoint
 

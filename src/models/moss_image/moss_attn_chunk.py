@@ -48,11 +48,12 @@ import time
 import numpy as np
 from ml_dtypes import bfloat16
 
-from ..operators import bfp16
-from ..operators.fused.operator import FusedOperator
-from ..prefill import attn as PA
-from ..prefill.gemm import Layout
-from . import adaln
+from artlite.operators import bfp16
+from artlite.operators.fused.operator import FusedOperator
+from artlite.prefill import attn as PA
+from artlite.prefill.gemm import Layout
+from artlite.vision import adaln
+
 from .moss_attn import norm_pair
 
 DM, HEADS, HD, ROT = 3072, 24, 128, 64

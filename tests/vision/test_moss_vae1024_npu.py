@@ -1,4 +1,4 @@
-"""MOSS-Image's VAE decoder at 1024 x 1024 (``models.moss.vae``: the levels' chain 128 / 256 / 512 / 1024): the host
+"""MOSS-Image's VAE decoder at 1024 x 1024 (``models.moss_image.vae``: the levels' chain 128 / 256 / 512 / 1024): the host
 side's layouts, the whole decode against the official CPU decoder, the timings.
 
 Slow (it builds the dispatch, ~7.8 GiB of DDR images): ``pytest tests/vision/test_moss_vae1024_npu.py --run-slow``; the
@@ -12,19 +12,19 @@ import os
 import subprocess
 import tempfile
 import time
-from pathlib import Path
 
 import numpy as np
 import pytest
 from ml_dtypes import bfloat16
 
+from artlite.model_config import model_path
 from artlite.operators.design import COLS
 from artlite.vision import layout as L
 from artlite.vision.device import VisionDevice
 from artlite.vision.layers import DTensor
-from models.moss import vae
+from models.moss_image import vae
 
-VAE_DIR = Path.home() / ".artlite/models/OpenMOSS-Team/MOSS-Image-SFT/vae"
+VAE_DIR = model_path("OpenMOSS-Team/MOSS-Image-SFT/vae")
 pytestmark = pytest.mark.slow  # (--run-slow; a whole build and a decode)
 
 

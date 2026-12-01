@@ -24,10 +24,10 @@ import torch
 from ml_dtypes import bfloat16
 
 from artlite.vision import adaln
-from artlite.vision import moss_attn as MA
-from artlite.vision import moss_attn_chunk as CA
-from artlite.vision import moss_chain as MC
-from artlite.vision import moss_plan as P
+from models.moss_image import moss_attn as MA
+from models.moss_image import moss_attn_chunk as CA
+from models.moss_image import moss_chain as MC
+from models.moss_image import moss_plan as P
 
 from ..numerics import rel_native
 
@@ -113,7 +113,7 @@ def test_the_block_with_the_chunk_attention() -> None:
     h5 = rows("H5", P.D_MODEL)
 
     print("\nthe block's segments with the chunk attention (rel-L2 / cos against dit_chain on the segment's own input)")
-    from artlite.vision import dit_chain as C
+    from models.moss_image import dit_chain as C
     x = np.zeros((T, MC.KC), np.float32)
     x[:, :128] = chain.model["x128"]
     _report("patch_embed", h1, C.linear(np.pad(w["patch_embed"], [(0, 0), (0, MC.KC - P.PATCH_EMBED.K)]), x))

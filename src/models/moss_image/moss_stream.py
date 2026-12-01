@@ -17,7 +17,8 @@ from __future__ import annotations
 
 import numpy as np
 
-from . import adaln
+from artlite.vision import adaln
+
 from . import moss_plan as P
 from .moss_image import checkpoint_tensors
 

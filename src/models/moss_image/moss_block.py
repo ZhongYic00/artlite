@@ -87,12 +87,13 @@ from aie.iron.controlflow import range_
 from aie.iron.device import NPU2, Tile
 from ml_dtypes import bfloat16
 
-from ..operators import templating
-from ..operators.base import ArgSpec, ArtcOperator
-from ..operators.design import COLS, linear_tap
-from ..operators.fused import Library
-from ..prefill.norm.prefill_norm import PrefillNormOperator
-from . import adaln
+from artlite.operators import templating
+from artlite.operators.base import ArgSpec, ArtcOperator
+from artlite.operators.design import COLS, linear_tap
+from artlite.operators.fused import Library
+from artlite.prefill.norm.prefill_norm import PrefillNormOperator
+from artlite.vision import adaln
+
 from . import moss_attn_chunk as CA
 from . import moss_chain as MC
 from . import moss_image as MI

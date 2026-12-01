@@ -1,4 +1,4 @@
-"""MOSS-Image's VAE decoder (``models.moss.vae``) on the NPU: the design's layouts (host side), the whole decode
+"""MOSS-Image's VAE decoder (``models.moss_image.vae``) on the NPU: the design's layouts (host side), the whole decode
 against the official CPU decoder and the timings.
 
 The decode's reference is the official one: ``tests/vision/moss_vae.py`` -- diffusers' ``AutoencoderKLFlux2`` in an
@@ -15,19 +15,19 @@ import os
 import subprocess
 import tempfile
 import time
-from pathlib import Path
 
 import numpy as np
 import pytest
 from ml_dtypes import bfloat16
 
+from artlite.model_config import model_path
 from artlite.operators.design import COLS
 from artlite.vision import layout as L
 from artlite.vision.device import VisionDevice
 from artlite.vision.layers import DTensor
-from models.moss import vae
+from models.moss_image import vae
 
-VAE_DIR = Path.home() / ".artlite/models/OpenMOSS-Team/MOSS-Image-SFT/vae"
+VAE_DIR = model_path("OpenMOSS-Team/MOSS-Image-SFT/vae")
 
 
 def _env(name: str) -> str:

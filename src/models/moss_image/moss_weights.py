@@ -37,8 +37,9 @@ import threading
 
 import numpy as np
 
-from .. import cache, parallel_compile, settings
-from ..operators import bfp16
+from artlite import cache, parallel_compile, settings
+from artlite.operators import bfp16
+
 from . import moss_image as MI
 from . import moss_plan as P
 
@@ -212,7 +213,7 @@ def pack_layer(path: str, layer: int = 0) -> tuple[MI.MossImage, np.ndarray]:
 def blob_key(path: str) -> str:
     """The packed blob's key: the checkpoint's files (name, size, modification time: ``vision.state``'s rule) and the
     format's version (no absolute path: a moved checkpoint keeps its blob)."""
-    from .. import hf_model
+    from artlite import hf_model
 
     h = hashlib.sha256(f"{MI.GGUF_ARCH} v{FORMAT}".encode())
     for f in hf_model.model_files(path):

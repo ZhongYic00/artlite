@@ -26,9 +26,9 @@ import pytest
 import torch
 
 from artlite.vision import adaln
-from artlite.vision import dit_chain as C
-from artlite.vision import moss_chain as MC
-from artlite.vision import moss_plan as P
+from models.moss_image import dit_chain as C
+from models.moss_image import moss_chain as MC
+from models.moss_image import moss_plan as P
 
 from ..numerics import rel_native
 

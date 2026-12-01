@@ -13,11 +13,11 @@ import time
 import numpy as np
 import pytest
 
-from artlite.vision import moss_block as MB
-from artlite.vision import moss_chain as MC
-from artlite.vision import moss_image as MI
-from artlite.vision import moss_plan as P
-from artlite.vision import moss_stream as ST
+from models.moss_image import moss_block as MB
+from models.moss_image import moss_chain as MC
+from models.moss_image import moss_image as MI
+from models.moss_image import moss_plan as P
+from models.moss_image import moss_stream as ST
 
 from .test_moss_real_chain import _checkpoint
 

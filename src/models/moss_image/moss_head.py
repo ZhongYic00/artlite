@@ -39,11 +39,12 @@ from __future__ import annotations
 import numpy as np
 from ml_dtypes import bfloat16 as mlbf
 
-from ..gemm.gemm_q import GemmQOperator
-from ..operators import bfp16
-from ..operators.fused.operator import FusedOperator
-from ..prefill.norm.prefill_norm import PrefillNormOperator
-from . import adaln
+from artlite.gemm.gemm_q import GemmQOperator
+from artlite.operators import bfp16
+from artlite.operators.fused.operator import FusedOperator
+from artlite.prefill.norm.prefill_norm import PrefillNormOperator
+from artlite.vision import adaln
+
 from . import moss_chain as MC
 from . import moss_image as MIM
 from . import moss_plan as P

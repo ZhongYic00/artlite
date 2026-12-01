@@ -1,4 +1,4 @@
-"""MOSS-Image's full-NPU image: the joint DiT's 42 blocks (CFG Euler) and the VAE decoder of ``models.moss.vae`` in
+"""MOSS-Image's full-NPU image: the joint DiT's 42 blocks (CFG Euler) and the VAE decoder of ``models.moss_image.vae`` in
 one process, the image of the same prompt / seed / steps as the first image, its PSNR against the CPU decoder's.
 
 The text rows are `test_moss_first_image`'s (``MOSS_IMAGE_TEXT``: text_pos.npy / text_neg.npy); the device runs one
@@ -28,7 +28,8 @@ import time
 import numpy as np
 import pytest
 
-from artlite.vision import moss_pipeline as MP
+from artlite.model_config import model_path
+from models.moss_image import moss_pipeline as MP
 
 from .test_moss_stream import _checkpoint
 
@@ -36,6 +37,7 @@ pytestmark = pytest.mark.slow
 
 SIZE = 512
 TEXT_PAD = 64
+VAE_DIR = model_path("OpenMOSS-Team/MOSS-Image-SFT/vae")
 PROMPT = "A red apple on a wooden table, soft daylight, photorealistic"
 
 
@@ -59,8 +61,8 @@ def test_the_full_npu_image() -> None:
         pytest.skip("MOSS_IMAGE_TEXT: no text encoder rows (text_pos.npy / text_neg.npy)")
     if not out:
         pytest.skip("MOSS_IMAGE_OUT: no output directory")
-    if not os.path.isdir(MP.VAE_DIR):
-        pytest.skip(f"{MP.VAE_DIR}: the VAE's directory is absent")
+    if not os.path.isdir(VAE_DIR):
+        pytest.skip(f"{VAE_DIR}: the VAE's directory is absent")
     if not ref_npy and not (vae_python and os.path.isfile(vae_python)):
         pytest.skip("MOSS_IMAGE_VAE: no python with torch / diffusers, and MOSS_IMAGE_REF: no CPU decode")
     steps = int(os.environ.get("MOSS_IMAGE_STEPS", "8"))
@@ -71,7 +73,8 @@ def test_the_full_npu_image() -> None:
     print(f"\nfull NPU: {SIZE} x {SIZE}, {steps} steps, CFG {MP.GUIDANCE}, negative skips {MP.SKIP_LAYERS}; "
           f"block {block}; text rows {pos.shape} / {neg.shape}")
     t0 = time.perf_counter()
-    pipe = MP.ImagePipeline(path, height=SIZE, width=SIZE, steps=steps, text_pad=TEXT_PAD, vae="npu", block=block)
+    pipe = MP.ImagePipeline(path, height=SIZE, width=SIZE, steps=steps, text_pad=TEXT_PAD, vae="npu",
+                            vae_dir=VAE_DIR, block=block)
     t_pre = time.perf_counter() - t0
     print(f"  pipeline: {t_pre:.1f} s (preloaded {pipe.preload_bytes() / 2**30:.2f} GiB), joint {pipe.tokens} tokens")
     t0 = time.perf_counter()

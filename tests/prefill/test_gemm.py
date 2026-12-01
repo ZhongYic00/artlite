@@ -343,8 +343,8 @@ def test_the_gate_epilogue() -> None:
     on this machine is synthetic: ``MossImage``). The gate is a runtime side buffer: one extra object of the B stream
     per token chunk and column (its front the column's channels), the core copying it into a buffer (``gcopy``) and
     the pass's epilogue multiplying the C tile (``gres``); the host pre-permutes it (``gate_bytes``)."""
-    from artlite.vision import moss_image as MI
-    from artlite.vision import moss_plan as P
+    from models.moss_image import moss_image as MI
+    from models.moss_image import moss_plan as P
 
     M, K, N = 64, P.O_PROJ.K, P.O_PROJ.N
     rng = np.random.default_rng(11)
