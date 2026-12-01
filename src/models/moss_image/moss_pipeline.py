@@ -17,7 +17,8 @@ the official one (bf16 operands, fp32 accumulate: `tests/vision/test_moss_stream
 The DiT's path is a switch: ``block="chain"`` (the default) is `Chain`'s seven segments and the attention host-dispatched
 per layer; ``block="m2"`` is `moss_block.Block`'s one dispatch a layer, the stream and the intermediate buffers staying on
 the device and every layer's weights a byte offset of the preloaded BOs. The numbers of both are the same arithmetic in
-the same order (the m2a and walk gates compare them byte for byte).
+the same order (the tests compare them byte for byte: ``tests/vision/test_moss_m2_walk.py`` and
+``test_moss_real_chain.py``).
 
 ``block="cfg"`` merges the two branches of the classifier-free guidance: they share every weight (only their text rows
 differ, and the latents), so one chunk of ``2 * branch`` rows (the positive branch's first) runs the same 42 dispatches
@@ -34,8 +35,8 @@ BDs at 2048 rows: a 1024 x 1024 frame's 4096 video rows and the text's 64 run as
 This pipeline draws 512 x 512 (`T` 1088 with 64 text rows) and 1024 x 1024 (`T` 4160), and `models.moss_image.vae.NpuVae`
 decodes both (`vae="npu"`: one decoder a size, its levels by the latents' 64 or 128 px image).
 
-``block="cfg"`` and the parts compose (``block="cfg"`` at 1024 x 1024: a branch's 4160 rows as its parts, two
-branches), but the pipeline's cfg path is its 512 x 512 form (the m2 path's numbers, one forward a step).
+``block="cfg"`` and the parts compose: at 1024 x 1024 a branch's 4 160 rows run as its parts, and each part's
+dispatch carries both branches (the model's path, one forward a step).
 """
 
 from __future__ import annotations
@@ -118,7 +119,7 @@ class ImagePipeline:
     """The DiT's joint pass and the sampling loop: text rows in, the latents out; ``vae``: what decodes them.
 
     ``vae="cpu"`` (the default) leaves the latents to the official CPU decoder (``tests/vision/moss_vae.py`` in an
-    environment with torch, as the first image's run did); ``vae="npu"`` decodes them in this process with
+    environment with torch, the reference decode out of process); ``vae="npu"`` decodes them in this process with
     ``models.moss_image.vae.NpuVae`` on a ``VisionDevice`` (the pipeline's own, shared by every decode; the DiT's segments
     run on their ``artlite.Device`` contexts, so this is a second context)."""
 

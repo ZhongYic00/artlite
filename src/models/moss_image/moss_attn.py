@@ -1,5 +1,5 @@
 """The DiT block's attention (MHA-24, head_dim 128, 64 rotated pairs) on the NPU: the decode overlay's attention cores,
-driven past the whole chunk (`moss_chain`'s attention segment, a3-1).
+driven past the whole chunk (`moss_chain`'s attention segment).
 
 The block's attention is *non-causal over the chunk's 512 tokens*: every row sees every key. The decode design's rows
 see a cache's positions up to their own, so the chunk's K / V records are the per-head cache (positions 0 .. T - 1) and

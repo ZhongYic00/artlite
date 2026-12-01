@@ -10,13 +10,14 @@ per-head norm of the 128, the DiT's rotate-half, softmax over bfp16 operands).
 The attention is the eighth dispatch: the block's MHA-24 at the qkv segment's rows, writing the o's A, so it sits
 between ``qkv`` and ``o`` and its own ms are the chain's (``attention``). Two forms: the decode design driven past the
 chunk's cache (`moss_attn.BlockAttention`: 128 passes of 4 rows, the default) and the prefill form
-(`moss_attn_chunk.ChunkAttention`: one dispatch of the prep and three attentions, 8 passes of 64 queries; ``Chain(attention="chunk")``
-and a3-3's numbers). The host's arithmetic (`attention`) stays as the reference the tests judge the device by. The residual adds are the host's
-(``adaln.gate_res``'s arithmetic, one bf16 rounding), because the GEMMs' gate multiplies only.
+(`moss_attn_chunk.ChunkAttention`: one dispatch of the prep and three attentions, 8 passes of 64 queries;
+``Chain(attention="chunk")``, the chain's form for the joint chunk). The host's arithmetic (`attention`) stays as the
+reference the tests judge the device by. The residual adds are the host's (``adaln.gate_res``'s arithmetic, one bf16
+rounding), because the GEMMs' gate multiplies only.
 
-The weights are synthetic (no MOSS-Image checkpoint on this machine): random bf16 tensors at the image's (padded)
-shapes packed by `moss_image.MossImage.pack` — the model's byte layout, so the offsets, tiles and GEMM walks are the
-model's. The gate up's image interleaves the model's gate and up rows in 8-row blocks ([8 gate | 8 up] a SiLU group's
+The default weights are synthetic (the checkpoint's are `real_weights`' path below): random bf16 tensors at the
+image's (padded) shapes packed by `moss_image.MossImage.pack` — the model's byte layout, so the offsets, tiles and
+GEMM walks are the model's. The gate up's image interleaves the model's gate and up rows in 8-row blocks ([8 gate | 8 up] a SiLU group's
 tile pair): `gate_up_weights` builds that, `deinterleave` maps the GEMM's 2 F output rows back to the model's halves.
 
 The real weights are the same image (``moss_weights``: the checkpoint's tensors packed by the native packer):
@@ -575,7 +576,8 @@ class Chain:
 
     def _pass(self, x: np.ndarray, stream: np.ndarray | None = None) -> dict[str, np.ndarray]:
         """One pass of the seven segments: the C's host hand-off to the next A, the residuals added in place.
-        ``stream``: the block's residual input (a3-2's second block: the first's output plus the step's embedding) —
+        ``stream``: the block's residual input (the second block onward: the previous block's output plus the step's
+        embedding) —
         the patch embed is then not dispatched and ``H1`` is the stream."""
         f = self.fused
         if stream is None:
@@ -595,7 +597,7 @@ class Chain:
         out["Q3b"] = q3b = self.q3b
         self.segment("o", {"Q3b": q3b})
         out["H3"] = h3 = self.value("o", "H3")
-        res = np.asarray(out["H1"], np.float32).reshape(-1)  # (the stream: the o's residual, a3-2's second block)
+        res = np.asarray(out["H1"], np.float32).reshape(-1)  # (the stream: the o's residual)
         h3[:] = adaln.bf(np.asarray(h3, np.float32) + res)
         self.segment("norm2", {"H3": h3})
         out["H4"] = self.value("norm2", "H4")
@@ -609,7 +611,8 @@ class Chain:
     def run(self, x: np.ndarray | None = None, attn: np.ndarray | None = None, *, stream: np.ndarray | None = None,
             timing: int = 0, record: bool = False) -> dict:
         """The chain's pass(es): ``x`` the patch embed's A panels (default the model's latents), ``stream`` the block's
-        residual input (a3-2: the second block on the first's output, no patch embed), ``attn`` the attention's C rows
+        residual input (the second block onward: the previous block's output, no patch embed), ``attn`` the attention's
+        C rows
         (the input port: given, not the device's own attention). ``timing``: that many measured passes after a warm-up;
         ``record``: time the one pass (no warm-up: the 42-block walk, whose weight swap dominates each pass anyway).
         Returns the buffers' values and, with ``timing`` or ``record``, each segment's ms (medians of the recorded
