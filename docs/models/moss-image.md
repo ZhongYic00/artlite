@@ -25,7 +25,7 @@ apple_512.png: 512x512, seed 42
 
 The 28.4 s load is the 5.3 GB GGUF file's pages read from disk (6.9 s where the page cache kept them); the DiT's
 7.5 s build is its preload and its designs' compile, and the VAE's 5.65 s is the decoder's own build and first decode
-(a decode after it: [below](#speed-and-accuracy-strix-halo)). The image options follow stable-diffusion.cpp's
+(a decode after it: [below](#speed-and-accuracy-strix-point)). The image options follow stable-diffusion.cpp's
 `sd-cli`, so the card's few-step run is passed as `--steps 8` and `--cfg-scale 3.0` (the CLI's defaults, 20 and 7.0,
 are Stable Diffusion 1.5's); `--sampler` is accepted and ignored (the scheduler has the official shift-5 Euler alone).
 
@@ -110,17 +110,27 @@ generator.
 | sampling | classifier-free guidance 3.0, both branches merged into one forward a step, the official shift-5 Euler, 8 steps | greedy, one prompt of the whole recording (30 s chunks' tokens) |
 | memory | one image a process: the 9B's 5.3 GB and the DiT's 4.98 GiB do not both fit | one recording a prompt: the tower's and the language model's weights together |
 
-## Speed and accuracy (Strix Halo)
+## Speed and accuracy (Strix Point)
+
+Steady state (inside one process that keeps the pipeline: the encoder and the builds are already there; `artlite-cli` draws one image a process, so a CLI run pays the loads):
 
 | | 512 x 512 | 1024 x 1024 |
 |---|---|---|
 | joint rows (one CFG branch) | 1088 (1024 video + 64 text) | 4160 (4096 video + 64 text; parts 2048 + 2048 + 64) |
-| the DiT built (preload and compile) | 7.5 s | 25.2 s |
 | one Euler step, both branches merged | 1.54 s | 7.22 s |
 | 8 steps | 12.32 s | 57.79 s |
-| the VAE's first decode (build and decode) | 5.65 s | 25.00 s |
-| a decode after it | 0.25 s | 1.13 s |
-| one CLI image, loads included | 55.5 s (28.4 s of them the text encoder's load) | 1 m 57 s (6.9 s the text encoder's load) |
+| the text encoder | 0.4-0.5 s | 0.4 s |
+| the VAE's decode | 0.25 s | 1.13 s |
+| **one image (steady)** | **~13.1 s** | **~59.3 s** |
+
+The first image adds, once:
+
+| | 512 x 512 | 1024 x 1024 |
+|---|---|---|
+| the text encoder's load (Qwen3.5-9B, 5.3 GB) | +28.4 s (6.9 s with the file in the page cache) | +6.9 s |
+| the DiT's build (pack the checkpoint, compile the designs) | +7.5 s | +25.2 s |
+| the VAE's first decode (build and decode) | +5.4 s | +23.9 s |
+| **one CLI image, cold** | **55.5 s** | **1 m 57 s** |
 
 Sampling is the weight stream: a step reads the DiT's 4.98 GiB once (the two branches' rows in the same chunk).
 The 1024 x 1024 frame's steps add the attention's cache (the branch's 24 heads, 4160 keys: 51 MB of K / V a
