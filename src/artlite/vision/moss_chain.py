@@ -30,6 +30,7 @@ model's shared `video_embedder`) staying.
 """
 
 import time
+from collections.abc import Iterable
 
 import numpy as np
 from ml_dtypes import bfloat16 as mlbf
@@ -264,14 +265,44 @@ def sinusoid(timestep: float, half: int = TIME_HALF) -> np.ndarray:
     return np.concatenate([np.cos(phase), np.sin(phase)]).astype(np.float32)
 
 
-def time_embedding(path: str, timestep: float = 0.5) -> np.ndarray:
-    """The step's time MLP output (D_MODEL, bf16 values): the fp32 sinusoid -> ``time_embedding.0`` (SiLU) ->
-    ``time_embedding.2``, the official forward's ``time`` (``.float()`` there)."""
-    t = MI.checkpoint_tensors(path, CHECKPOINT_RUNTIME[:5])
+MOD_NAMES = ("time_embedding.0.weight", "time_embedding.0.bias", "time_embedding.2.weight", "time_embedding.2.bias",
+             "shared_block_modulation.weight", "shared_block_modulation.bias",
+             "video_head_modulation.weight", "video_head_modulation.bias")  # (a step's two modulations)
+
+
+def _time_mlp(t: dict[str, np.ndarray], timestep: float) -> np.ndarray:
+    """The step's time MLP output (D_MODEL, bf16 values) from its tensors: the fp32 sinusoid -> ``time_embedding.0``
+    (SiLU) -> ``time_embedding.2``."""
     emb = adaln.bf(sinusoid(timestep))
     h = _linear(emb, t["time_embedding.0.weight"], t["time_embedding.0.bias"])
     h = adaln.bf(h * (1.0 / (1.0 + np.exp(-h))))  # (SiLU, bf16 out)
     return _linear(h, t["time_embedding.2.weight"], t["time_embedding.2.bias"])
+
+
+def time_embedding(path: str, timestep: float = 0.5) -> np.ndarray:
+    """The step's time MLP output (D_MODEL, bf16 values): the fp32 sinusoid -> ``time_embedding.0`` (SiLU) ->
+    ``time_embedding.2``, the official forward's ``time`` (``.float()`` there)."""
+    return _time_mlp(MI.checkpoint_tensors(path, CHECKPOINT_RUNTIME[:5]), timestep)
+
+
+def modulations(path: str, timesteps: Iterable[float]) -> tuple[list[np.ndarray], list[np.ndarray]]:
+    """A prompt's step and head modulations for every timestep, from **one** read of the checkpoint (the two Linears are
+    ``shared_block_modulation`` 3072 -> 6 D and ``video_head_modulation`` 3072 -> 2 D, 132 MB of bf16; the time MLP was
+    computed twice a step, once for each). A step's per-step read measured 0.23 s at 512 x 512 and 0.3-0.4 s at
+    1024 x 1024 with the model's 5.35 GB of weights resident (page cache pressure: 47 ms on an idle box).
+
+    Returns ``(mods, heads)``: ``mods[i]`` the (6, D_MODEL) of ``step_modulation`` at ``timesteps[i]``, ``heads[i]``
+    the (2, D_MODEL) of ``head_modulation`` — the same arithmetic and the same bf16 roundings (one ``time`` a step,
+    the official forward's)."""
+    t = MI.checkpoint_tensors(path, MOD_NAMES)
+    mods, heads = [], []
+    for timestep in timesteps:
+        time = _time_mlp(t, float(timestep))
+        mods.append(_linear(time, t["shared_block_modulation.weight"],
+                            t["shared_block_modulation.bias"]).reshape(P.MOD_SLOTS, P.D_MODEL))
+        heads.append(_linear(time, t["video_head_modulation.weight"],
+                             t["video_head_modulation.bias"]).reshape(2, P.D_MODEL))
+    return mods, heads
 
 
 def step_modulation(path: str, timestep: float = 0.5) -> np.ndarray:

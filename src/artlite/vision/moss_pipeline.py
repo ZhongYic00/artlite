@@ -9,7 +9,12 @@ Here the pass is `Chain`'s: the video rows (the patch embed's C, the video embed
 branch's real rows as ``valid`` (the text padded to a 64-row multiple, whose rows are masked keys and dropped
 outputs); every layer's weights are a byte offset of the weight segments' BOs (`Chain.preload_sharded`: the
 chain's four weight segments re-point at each layer; `moss_weights` packs and caches them), the step's modulation into
-its side buffer. The head reads the video rows only.
+its side buffer. The step's two modulations are read once a prompt (`moss_chain.modulations`: the checkpoint's two
+Linears are 132 MB, and a per-step read measured 0.23 s of a 512 x 512 step's host time, 0.3-0.4 s of a 1024 x 1024
+step's, with the weights resident). The head reads the video rows only: the
+host's arithmetic (`moss_stream.Head`) or, with ``head="npu"``, `moss_head.Head`'s one device item (whose BFP16 operands
+and bf16 C round the rows by 1.1% — the 8-step CFG loop amplifies that to cos 0.955 on the latents, so it is a
+measurement, not the pipeline's arithmetic).
 
 The DiT's path is a switch: ``block="chain"`` (the default) is `Chain`'s seven segments and the attention host-dispatched
 per layer; ``block="m2"`` is `moss_block.Block`'s one dispatch a layer, the stream and the intermediate buffers staying on
@@ -47,6 +52,7 @@ import numpy as np
 from . import moss_attn_chunk as CA
 from . import moss_block as MB
 from . import moss_chain as MC
+from . import moss_head as MH
 from . import moss_image as MI
 from . import moss_plan as P
 from . import moss_stream as ST
@@ -124,7 +130,8 @@ class ImagePipeline:
     def __init__(self, path: str, *, height: int = 512, width: int = 512, steps: int = STEPS,
                  guidance: float = GUIDANCE, skip_layers: tuple[int, ...] = SKIP_LAYERS, text_pad: int = 64,
                  timestep: float = 0.5, preload: bool = True, vae: str = "cpu", vae_dir: str | None = None,
-                 block: str = "chain", npu: object | None = None, chunk: int = MB.CHUNK, qb: int | None = None) -> None:
+                 block: str = "chain", npu: object | None = None, chunk: int = MB.CHUNK, qb: int | None = None,
+                 head: str = "host") -> None:
         """``text_pad``: the text rows the joint sequence carries (a 64-row multiple, the attention's cache group); a
         longer prompt needs a rebuild. ``preload``: every layer's bytes in the weight segments' BOs (5.35 GB,
         `moss_weights.PackedWeights`: packed in a background thread, or read from its blob, while this constructor's
@@ -177,6 +184,14 @@ class ImagePipeline:
             self.chain = MC.Chain(self.tokens, attention="chunk", model=self.model, image=image)
             if self.weights is not None:
                 self.chain.preload_sharded(path, weights=self.weights)
+        assert head in ("host", "npu"), head
+        self.head_mode = head
+        # (``head="npu"``: the head on the device, one item; the m2 block's stream is read in place (its H5 BO an external
+        # A; the CFG merge's second branch at that branch's byte offset of it), the chain's stream is the host's)
+        stream = (self.m2.b["H5"]._raw, 0) if self.m2 is not None and head == "npu" else None
+        self.head_npu = MH.Head(path, self.video, stream=stream, head=self.head) if head == "npu" else None
+        # (a prompt's modulations, once: the checkpoint's two Linears are 132 MB, a per-step read)
+        self.mods, self.head_mods = MC.modulations(path, timesteps(sigmas(self.steps)))
         self.timings: dict[str, float] = {}
         self._last_ms = 0.0  # (the m2 forward's wall ms)
         self._last_layers = 0.0  # (its layers' dispatches' sum)
@@ -209,12 +224,15 @@ class ImagePipeline:
                 continue
             out = chain._pass(None, stream=stream)
             stream = np.asarray(out["H5"], np.float32).reshape(self.tokens, P.D_MODEL)
+        if self.head_npu is not None:
+            return self._head(stream[:self.video], head_mod=head_mod)
         return self.head(stream[:self.video], head_mod)
 
     def _forward_m2(self, latents: np.ndarray, text_rows: np.ndarray, valid: int, mod: np.ndarray,
                     head_mod: np.ndarray, *, skip_layers: tuple[int, ...], record: bool) -> np.ndarray:
         """One forward on ``moss_block``'s path: the patch embed, then each layer's one dispatch (the stream stays in
-        the device's ``H5`` / ``H1b`` buffers; nothing is copied between a layer's segments), the head on the host."""
+        the device's ``H5`` / ``H1b`` buffers; nothing is copied between a layer's segments), the head on the host — or,
+        with ``head="npu"``, on the device reading that ``H5`` in place (``moss_head.Head``: one item)."""
         blk = self.m2
         t0 = time.perf_counter()
         blk.set_step(mod)  # (the norms' folds and the gates for every layer)
@@ -229,8 +247,11 @@ class ImagePipeline:
             if layer in skip_layers:
                 continue
             blk.run_layer(layer, timing=record)
-        rows = np.asarray(blk.read_h5(), np.float32).reshape(self.tokens, P.D_MODEL)
-        velocity = self.head(rows[:self.video], head_mod)
+        if self.head_npu is not None:  # (the head reads the block's H5 in place: no read-back, no fp32 conversion)
+            velocity = self._head(head_mod=head_mod)
+        else:
+            rows = np.asarray(blk.read_h5(), np.float32).reshape(self.tokens, P.D_MODEL)
+            velocity = self.head(rows[:self.video], head_mod)
         self._last_ms = (time.perf_counter() - t0) * 1e3
         self._last_layers = float(sum(blk.ms) * 1e3)
         return velocity
@@ -271,12 +292,24 @@ class ImagePipeline:
             blk.run_layer(layer, timing=record)
             if keep is not None:
                 blk.write_rows("H5", n, keep)
-        rows = np.asarray(blk.read_h5(), np.float32).reshape(self.tokens, P.D_MODEL)
-        cond = self.head(rows[:video], head_mod)
-        uncond = self.head(rows[n:n + video], head_mod)
+        if self.head_npu is not None:
+            cond = self._head(head_mod=head_mod, offset=0)
+            uncond = self._head(head_mod=head_mod, offset=n * P.D_MODEL * 2)  # (the negative branch's rows of the same BO)
+        else:
+            rows = np.asarray(blk.read_h5(), np.float32).reshape(self.tokens, P.D_MODEL)
+            cond = self.head(rows[:video], head_mod)
+            uncond = self.head(rows[n:n + video], head_mod)
         self._last_ms = (time.perf_counter() - t0) * 1e3
         self._last_layers = float(sum(blk.ms) * 1e3)
         return cond, uncond
+
+    def _head(self, rows: np.ndarray | None = None, *, head_mod: np.ndarray, offset: int | None = None) -> np.ndarray:
+        """The video rows' head on the device (`moss_head.Head`: the norm, the step's ``head_mod`` folded in and the
+        3072 -> 128 Linear, one item): ``rows`` the chain's host rows, or ``offset`` the rows' byte offset of the m2
+        block's ``H5`` (the stream read in place; the CFG merge's second branch is that BO at its branch's offset)."""
+        assert self.head_npu is not None, "head='host': the head's arithmetic is the host's (no item)"
+        self.head_npu.set_mod(head_mod)
+        return self.head_npu.run(rows, offset=offset)
 
     # ---- the sampling loop
 
@@ -297,8 +330,7 @@ class ImagePipeline:
         t0 = time.perf_counter()
         for i, timestep in enumerate(times):
             ts = time.perf_counter()
-            mod = MC.step_modulation(self.path, float(timestep))
-            head_mod = MC.head_modulation(self.path, float(timestep))
+            mod, head_mod = self.mods[i], self.head_mods[i]  # (the prompt's, computed once: `modulations`)
             if self.merged:  # (the two branches' one forward: both predictions from the one pass)
                 cond, uncond = self.forward_cfg(latents, pos_rows, pos_len, neg_rows, neg_len, mod, head_mod)
                 t[f"step{i}.cfg_ms"] = self.pass_ms()
@@ -390,7 +422,7 @@ class ImagePipeline:
         """Drop the DiT after its latents: its 5 GiB of weights and the 1024 VAE's 7.8 GiB of DDR images do not both fit
         one process' memory at 1024 px (the sampling's timings stay in ``timings``; nothing of the DiT is used after).
         The weights' BOs go with the pack (`weights`), which the chain / block alone would keep pinned."""
-        self.m2 = self.chain = None
+        self.m2 = self.chain = self.head_npu = None
         self.weights = None
         self.model = None
         gc.collect()
