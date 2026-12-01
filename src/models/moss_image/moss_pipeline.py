@@ -12,13 +12,12 @@ chain's four weight segments re-point at each layer; `moss_weights` packs them),
 its side buffer. The step's two modulations are read once a prompt (`moss_chain.modulations`: the checkpoint's two
 Linears are 132 MB, and a per-step read measured 0.23 s of a 512 x 512 step's host time, 0.3-0.4 s of a 1024 x 1024
 step's, with the weights resident). The head reads the video rows only: the host's arithmetic (`moss_stream.Head`),
-the official one (bf16 operands, fp32 accumulate: `tests/vision/test_moss_stream.py`).
+the official one (bf16 operands, fp32 accumulate: `tests/moss_image/test_dit.py`).
 
 The DiT's path is a switch: ``block="chain"`` (the default) is `Chain`'s seven segments and the attention host-dispatched
 per layer; ``block="m2"`` is `moss_block.Block`'s one dispatch a layer, the stream and the intermediate buffers staying on
 the device and every layer's weights a byte offset of the preloaded BOs. The numbers of both are the same arithmetic in
-the same order (the tests compare them byte for byte: ``tests/vision/test_moss_m2_walk.py`` and
-``test_moss_real_chain.py``).
+the same order (the m2a and walk gates compare them byte for byte).
 
 ``block="cfg"`` merges the two branches of the classifier-free guidance: they share every weight (only their text rows
 differ, and the latents), so one chunk of ``2 * branch`` rows (the positive branch's first) runs the same 42 dispatches
@@ -35,8 +34,8 @@ BDs at 2048 rows: a 1024 x 1024 frame's 4096 video rows and the text's 64 run as
 This pipeline draws 512 x 512 (`T` 1088 with 64 text rows) and 1024 x 1024 (`T` 4160), and `models.moss_image.vae.NpuVae`
 decodes both (`vae="npu"`: one decoder a size, its levels by the latents' 64 or 128 px image).
 
-``block="cfg"`` and the parts compose: at 1024 x 1024 a branch's 4 160 rows run as its parts, and each part's
-dispatch carries both branches (the model's path, one forward a step).
+``block="cfg"`` and the parts compose (``block="cfg"`` at 1024 x 1024: a branch's 4160 rows as its parts, two
+branches), but the pipeline's cfg path is its 512 x 512 form (the m2 path's numbers, one forward a step).
 """
 
 from __future__ import annotations
@@ -118,8 +117,8 @@ def unpatchify(rows: np.ndarray, height: int, width: int) -> np.ndarray:
 class ImagePipeline:
     """The DiT's joint pass and the sampling loop: text rows in, the latents out; ``vae``: what decodes them.
 
-    ``vae="cpu"`` (the default) leaves the latents to the official CPU decoder (``tests/vision/moss_vae.py`` in an
-    environment with torch, the reference decode out of process); ``vae="npu"`` decodes them in this process with
+    ``vae="cpu"`` (the default) leaves the latents to the official CPU decoder (``tests/moss_image/moss_vae.py`` in an
+    environment with torch, as the first image's run did); ``vae="npu"`` decodes them in this process with
     ``models.moss_image.vae.NpuVae`` on a ``VisionDevice`` (the pipeline's own, shared by every decode; the DiT's segments
     run on their ``artlite.Device`` contexts, so this is a second context)."""
 
@@ -342,7 +341,7 @@ class ImagePipeline:
         and weights' load, in seconds."""
         if self.vae != "npu":
             raise RuntimeError(f"vae={self.vae!r}: the CPU decoder is the reference out of process "
-                               f"(tests/vision/moss_vae.py); build the pipeline with vae='npu'")
+                               f"(tests/moss_image/moss_vae.py); build the pipeline with vae='npu'")
         t0 = time.perf_counter()
         if self._decoder is None:
             from . import vae as V
@@ -363,7 +362,7 @@ class ImagePipeline:
         written at ``out_png``, and the decode's seconds in ``timings["vae_decode"]``."""
         if self.vae != "npu":
             raise RuntimeError(f"vae={self.vae!r}: the CPU decoder is the reference out of process "
-                               f"(tests/vision/moss_vae.py); build the pipeline with vae='npu'")
+                               f"(tests/moss_image/moss_vae.py); build the pipeline with vae='npu'")
         self.load_vae()
         t0 = time.perf_counter()
         image = self._decoder(np.asarray(latents, np.float32))

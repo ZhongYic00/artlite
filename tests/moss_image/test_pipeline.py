@@ -1,6 +1,6 @@
 """MOSS-Image's pipeline (``models.moss_image.pipeline``): the registration in ``models.PIPELINES``, the request's
 sizes, and ``MossImage.txt2img``'s glue around the three networks — a fake backend's, since the real one's is a 5.3 GB
-text encoder and a 4.98 GiB DiT on the NPU (the slow gates: tests/vision/test_moss_*.py).
+text encoder and a 4.98 GiB DiT on the NPU (the slow gates: tests/moss_image/test_dit.py).
 
 Also the CLI's request (``models.cli``): an option left out is the pipeline's own default (MOSS-Image's 8 steps / 3.0,
 Stable Diffusion's 20 / 7.0), and the backend's one image a process (``MossBackend``'s released 9B encoder)."""
