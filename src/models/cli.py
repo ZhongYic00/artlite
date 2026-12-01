@@ -124,9 +124,14 @@ def arg_parser() -> argparse.ArgumentParser:
                      "interleaved text and speech: the text to stdout as it comes, the speech into this WAV file")
     img = p.add_argument_group("images (a diffusers directory)")
     img.add_argument("--negative-prompt", default="", help="what the image should not show (default: none)")
-    img.add_argument("--steps", type=int, default=20, help="sampling steps (default: 20)")
-    img.add_argument("--cfg-scale", type=float, default=7.0, help="classifier-free guidance scale (default: 7.0)")
-    img.add_argument("--sampler", choices=SAMPLERS, default="euler_a", help="sampling method (default: euler_a)")
+    img.add_argument("--steps", type=int, default=None,
+                     help="sampling steps (default: the pipeline's: 8 for MOSS-Image, 20 for Stable Diffusion 1.5)")
+    img.add_argument("--cfg-scale", type=float, default=None,
+                     help="classifier-free guidance scale (default: the pipeline's: 3.0 for MOSS-Image, 7.0 for "
+                          "Stable Diffusion 1.5)")
+    img.add_argument("--sampler", choices=SAMPLERS, default=None,
+                     help="sampling method (default: the pipeline's: euler_a for Stable Diffusion 1.5; MOSS-Image's "
+                          "scheduler is the shift-5 Euler alone)")
     img.add_argument("-o", "--output", help="the PNG file to write (default: output.png); --tts: the WAV file (default: "
                      "output.wav)")
     img.add_argument("-W", "--width", type=int, default=512,
@@ -165,7 +170,12 @@ def generate_image(args: argparse.Namespace) -> None:
     t0 = time.perf_counter()
     try:
         cls = pipeline_class(args.model)  # (its request's sizes, before a load)
-        cls.check_request(width=args.width, height=args.height, steps=args.steps)
+        # (an option the CLI was not given is the pipeline's own default: one that overwrote it -- SD's 20 steps /
+        # 7.0 at a MOSS request -- would run the model off its card)
+        steps = cls.default_steps if args.steps is None else args.steps
+        cfg_scale = cls.default_cfg_scale if args.cfg_scale is None else args.cfg_scale
+        sampler = cls.default_sampler if args.sampler is None else args.sampler
+        cls.check_request(width=args.width, height=args.height, steps=steps)
         text = prompt_text(args)
         sd = open_pipeline(args.model)
     except (OSError, ValueError, NotImplementedError) as e:
@@ -178,8 +188,14 @@ def generate_image(args: argparse.Namespace) -> None:
             sys.stderr.write(f"\rstep {step}/{steps}" + ("\n" if step == steps else ""))
             sys.stderr.flush()
 
-    out = sd.txt2img(text, negative_prompt=args.negative_prompt, steps=args.steps, cfg_scale=args.cfg_scale,
-                     sampler=args.sampler, seed=args.seed, width=args.width, height=args.height, progress=progress)
+    # (only the switches given: ``txt2img``'s own defaults are the model's)
+    request = {k: v for k, v in (("steps", args.steps), ("cfg_scale", args.cfg_scale), ("sampler", args.sampler))
+               if v is not None}
+    try:
+        out = sd.txt2img(text, negative_prompt=args.negative_prompt, seed=args.seed, width=args.width,
+                         height=args.height, progress=progress, **request)
+    except (OSError, ValueError, NotImplementedError) as e:
+        fail(e)
     output = args.output or "output.png"
     try:
         if out.png is not None:  # (the pipeline's own decoder wrote the file: MOSS-Image's reference bytes)
@@ -189,9 +205,10 @@ def generate_image(args: argparse.Namespace) -> None:
             write_png(output, out.pixels)
     except OSError as e:
         fail(e)
-    steps = f"{args.steps} step{'s' * (args.steps > 1)}"
-    sys.stderr.write(f"text encoder: {out.t_text:.2f} s; {steps} ({args.sampler}, cfg scale {args.cfg_scale:g}): "
-                     f"{out.t_steps:.2f} s ({out.t_steps / args.steps:.2f} s per step); VAE decoder: {out.t_vae:.2f} s\n"
+    per_step = out.t_steps / steps
+    step_text = f"{steps} step{'s' * (steps > 1)}"
+    sys.stderr.write(f"text encoder: {out.t_text:.2f} s; {step_text} ({sampler}, cfg scale {cfg_scale:g}): "
+                     f"{out.t_steps:.2f} s ({per_step:.2f} s per step); VAE decoder: {out.t_vae:.2f} s\n"
                      f"{output}: {args.width}x{args.height}, seed {args.seed}\n")
 
 

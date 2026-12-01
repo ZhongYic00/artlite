@@ -26,7 +26,9 @@ with the prefill's ELF still to build); ``txt2img`` encodes both branches (0.4-0
 releases the encoder, builds the DiT (its weights packed at every load: 4.5-15 s for the pack, a pipeline ready in
 15.0 s at 512 x 512), measures the steps (1.54 s a step at 512, 7.22 s at 1024, the CFG branches merged: the CLI's
 step time), releases the DiT (before the VAE's 7.8 GiB of images at 1024 px) and decodes (5.7 s at 512, 25.0 s at
-1024; the CLI's VAE time). One image a process; a second ``txt2img`` loads the encoder and the DiT again.
+1024; the CLI's VAE time). One image a process: ``MossBackend.encode`` releases the 9B encoder and does not load it
+again (a 27-28 s read of the 5.3 GB, and the VAE's own memory), so a second ``txt2img`` raises ValueError before a
+network runs; draw another image in another process.
 
 The image's PNG is the decoder's own bytes, as the reference image was written (``PIL.Image.save``: adaptive filters,
 64 KB IDAT chunks; ``Txt2Img.png``), so the CLI's file is the reference's byte for byte — the 512 x 512 apple's
@@ -141,21 +143,28 @@ class TextEncoder9B:
 
 class MossBackend:
     """The checkpoint's three networks on the NPU, loaded one after the other (``path``: the diffusers directory,
-    ``text_model``: the 9B GGUF file)."""
+    ``text_model``: the 9B GGUF file). One image a process: the 9B encoder is released after the first request (the
+    DiT's 4.98 GiB needs its 5.3 GB), and ``encode`` refuses a second one (``MossImage.txt2img``'s ValueError)."""
 
     def __init__(self, path: str, *, text_model: str):
         self.dit = os.path.join(path, "transformer")
         self.vae = os.path.join(path, "vae")
-        self.text_encoder = TextEncoder9B(text_model)  # (the pipeline's load time)
+        self.text_encoder: TextEncoder9B | None = TextEncoder9B(text_model)  # (the pipeline's load time)
         self.pipe = None  # (``models.moss_image.moss_pipeline.ImagePipeline`` while a request runs)
         self.t_build = 0.0  # (its seconds, the last request's)
 
     def encode(self, prompt: str, negative_prompt: str) -> tuple[np.ndarray, np.ndarray]:
-        """The prompt's rows, then the encoder's weights back (the DiT's build takes the memory)."""
-        try:
-            return self.text_encoder(prompt, negative_prompt)
-        finally:
-            self.text_encoder.release()
+        """The prompt's rows, then the encoder's weights back (the DiT's build takes the memory). ValueError on a
+        second request: the encoder was released, and one process draws one image."""
+        encoder = self.text_encoder
+        if encoder is None:
+            raise ValueError("MOSS-Image: one image a process: the 9B text encoder was released after the first "
+                             "image (its 5.3 GB and the DiT's 4.98 GiB do not both fit one process); run another "
+                             "process for a second one")
+        positive, negative = encoder(prompt, negative_prompt)
+        encoder.release()
+        self.text_encoder = None
+        return positive, negative
 
     def sample(self, positive: np.ndarray, negative: np.ndarray, *, steps: int, guidance: float, seed: int,
                width: int, height: int, progress: Callable[[int, int], None] | None = None) -> tuple[np.ndarray, float]:
@@ -195,6 +204,9 @@ class MossImage:
 
     name = "MOSS-Image"
     sizes = SIZES
+    default_steps = STEPS  # (the request the CLI leaves unset: ``txt2img``'s own default)
+    default_cfg_scale = GUIDANCE
+    default_sampler = "euler"
     check_request = staticmethod(check_request)
 
     def __init__(self, path: str, *, backend: Backend | None = None, text_model: str | None = None):
@@ -204,7 +216,8 @@ class MossImage:
         if backend is None:
             text = model_path(text_model or settings.MOSS_TEXT.get())
             if not os.path.isfile(text):
-                raise ValueError(f"{text}: the text encoder's GGUF file is absent (MOSS_TEXT, or --text-model)")
+                raise ValueError(f"{text}: the text encoder's GGUF file is absent (ARTLITE_MOSS_TEXT, "
+                                 f"artlite.settings.MOSS_TEXT)")
             self.text_model = text
             self.backend = MossBackend(path, text_model=text)
         else:
@@ -215,7 +228,8 @@ class MossImage:
                 progress: Callable[[int, int], None] | None = None) -> Txt2Img:
         """An image of ``prompt``: its two branches' rows, ``steps`` Euler steps of the DiT with guidance ``cfg_scale``
         away from ``negative_prompt``, the VAE's decode; ``progress(step, steps)`` after each step. ``sampler``: accepted
-        and ignored (the scheduler has the official shift-5 Euler alone)."""
+        and ignored (the scheduler has the official shift-5 Euler alone). One image a process: ``MossBackend``
+        releases its text encoder here, so a second call raises ValueError."""
         check_request(width=width, height=height, steps=steps)
         if sampler != "euler":
             sys.stderr.write(f"{self.name}: sampler {sampler!r} ignored: its scheduler is the official shift-5 Euler\n")
