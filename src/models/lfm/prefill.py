@@ -125,6 +125,7 @@ class LfmPrefill(ChunkPrefill):
         self.kv_bytes = {ov.kind(L): ov.kv_bytes(L) for L in self.kv_layers}  # (per KV head, a guard included)
         self.kv0 = {"swa": ov.guard * s.group, "full": 0}
         self.win = {"swa": self.cfg.sliding_window, "full": 0}
+        self.wrap = ov.kinds[0].wrap  # (the sliding-window caches' ring: a chunk within one turn of it)
         self._starts: dict[int, list[int]] = {}  # (per chunk size: its layers' first items, ``_layer_starts``)
         self._norm_ops: dict[tuple, ResidualNormOperator] = {}  # (one object per distinct norm)
         self.big = BIG if BIG * COLS * PG.d_pitch(self.img, BIG) <= D_STRIDE else BIG // 2
@@ -133,7 +134,8 @@ class LfmPrefill(ChunkPrefill):
         self.plans = self.ops[SUB].plans if SUB in self.ops else self.ops[max(self.ops)].plans
         self.nc = not self.cfg.causal  # (the full layers' attention non-causal: d1)
         self.attn = {(k, T): PA.AttnOperator(T=T, shape=s, kv_bytes=self.kv_bytes[k], kv_pad=self.pad, sub=self._pt(T),
-                                             swa=self.win[k], kv0=self.kv0[k], causal=k != "full" or not self.nc)
+                                             swa=self.win[k], kv0=self.kv0[k], causal=k != "full" or not self.nc,
+                                             wrap=self.wrap if k == "swa" else 0)
                      for k in kinds for T in self.sizes}
         self.conv = {T: ConvPrefillOperator(T=T, pitch=self.ops[self._t(T)].pitch["in"]) for T in self.sizes}
         self._rows()
@@ -180,7 +182,7 @@ class LfmPrefill(ChunkPrefill):
                 if (k, lay.key, pt) not in preps:
                     preps[(k, lay.key, pt)] = PA.PrepOperator(
                         T=pt, shape=self.shape, layout=lay, kv_bytes=self.kv_bytes[k], cs_positions=self.cs_rows,
-                        kv_pad=self.prep_pad, norm=True, eps=eps, kv0=self.kv0[k])
+                        kv_pad=self.prep_pad, norm=True, eps=eps, kv0=self.kv0[k], wrap=self.wrap if k == "swa" else 0)
         return _Ops(plans, qt, pitch, dp, f_part, n_in, norms, preps)
 
     def _norms(self, n: int, dp: int) -> tuple[ResidualNormOperator, ResidualNormOperator]:
@@ -355,6 +357,12 @@ class LfmPrefill(ChunkPrefill):
                 out |= prep.params(p0) | (at.set_params(sets) if at.nc else at.params(p0))
         return out
 
+    def fits(self, T: int, p0: int) -> bool:
+        """(and within one turn of the sliding-window caches' ring: their window's history before the chunk is the
+        ring's or its guard's, ``AttentionOverlay.mirror``)"""
+        kind = self.ov.kinds[0]
+        return super().fits(T, p0) and kind.turns(p0 // kind.pg, -(-T // kind.pg))
+
     def run(self, x: np.ndarray, p0: int, T: int = 0, *, sets: tuple[int, ...] | None = None) -> None:
         """A chunk of size T (default: the smallest that holds x): x (n, hidden) the embeddings of positions p0 .. p0 +
         n - 1 (the caches and conv histories hold the positions before). Leaves the attention layers' K / V of the
@@ -373,6 +381,7 @@ class LfmPrefill(ChunkPrefill):
             assert sets is None, "a causal model's prompt sees what is before it"
         self._stage_px(x, T, np.float32)
         self.ov.conv_base(p0)
+        self.ov.mirror(p0)  # (a ring's window before the chunk across its wrap: the guard)
         self._launch(T, p0, self.params(T, p0, n, sets or ()))
         self.ov.conv_at(p0 + n)
         dev.stale = True  # (the chunk's configurations replaced the operator cores' code pages)

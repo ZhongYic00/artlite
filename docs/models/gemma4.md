@@ -56,8 +56,10 @@ Memory:
   checkpoint's: 2.73 GB) are re-laid-out into a device buffer at load, in memory, at their quantization's size. Nothing
   is written to disk.
 - The per-layer token embedding (1.6 GB) stays in the mapped file: one row per token is read.
-- The KV cache: 222 MB at 4096 positions (every cache linear in the positions, the sliding-window
-  ones too: the prefill writes and reads them as the decode does).
+- The KV cache: 222 MB at 4096 positions. The full layers' caches are linear in the positions (13.5 KB a position);
+  the 20 sliding-window layers' are a ring of 128 groups (4096 positions, 159 MB) past that capacity, so they stop
+  growing with the context: 32K positions take 0.61 GB against 1.60 GB of linear caches (``wrap``: the ring's groups;
+  0 keeps them linear; a smaller ring leaves the prefill smaller chunks, which must stay within one turn of it).
 
 Speed and accuracy (E4B Q4_0, Strix):
 

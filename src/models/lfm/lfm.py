@@ -66,7 +66,8 @@ KEEP_VIDEOS = 2  # (videos whose sequences are kept)
 
 
 class NpuLfm(OverlayModel):
-    """The model on the NPU. ``capacity``: the positions the KV caches hold; ``kv_k``: their K precision ("single",
+    """The model on the NPU. ``capacity``: the positions the KV caches hold (the sliding-window layers' caches a ring
+    of ``overlay.WRAP`` groups past that capacity: ``wrap``); ``kv_k``: their K precision ("single",
     "hilo"); ``prefill``: prompts in chunks through the prefill (else as decode steps), of the sizes ``sizes``;
     ``weights``: the weight image's buffer, allocated ahead (``WeightBuffer``); ``readout``: a readout model (d1's
     decision models, ``models.readouts.readout_model``): no text generation (``generates``: its image holds no LM
@@ -79,9 +80,10 @@ class NpuLfm(OverlayModel):
 
     def __init__(self, gguf: GGUFFile, *, capacity: int = 4096, kv_k: str = "single", threads: int = 0,
                  prefill: bool = True, sizes: tuple[int, ...] = SIZES, weights: WeightBuffer | None = None,
-                 readout: bool = False, sequences: int = 1):
+                 readout: bool = False, sequences: int = 1, wrap: int | None = None):
         self.gguf = gguf
-        self.overlay = LfmOverlay(gguf, max_positions=capacity, kv_k=kv_k, weights=weights, sequences=sequences)
+        self.overlay = LfmOverlay(gguf, max_positions=capacity, kv_k=kv_k, weights=weights, sequences=sequences,
+                                  wrap=wrap)
         self.cfg = self.overlay.cfg
         self.causal = self.cfg.causal  # (d1's decision models: readouts of whole prompts, no decode steps)
         self.generates = not readout

@@ -375,8 +375,7 @@ class FlintPrefill(ChunkPrefill):
     def fits(self, T: int, p0: int) -> bool:
         """(and within one turn of a sliding-window ring: its window's history before the chunk is the ring's or its
         guard's, ``FlintOverlay.mirror``)"""
-        w = self.wrap["swa"]
-        return super().fits(T, p0) and (not w or (p0 // self.group) % w + T // self.group <= w)
+        return super().fits(T, p0) and self.ov.kinds[0].turns(p0 // self.group, T // self.group)
 
     def run(self, x: np.ndarray, p0: int, T: int = 0) -> None:
         """A chunk of size T (default: the smallest that holds x): x (n, hidden) the embeddings of positions p0 .. p0 +

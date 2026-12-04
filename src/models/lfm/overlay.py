@@ -26,8 +26,10 @@ x), while its GEMV input is (r + v / rms(v) w_post) w1 from those bf16 copies.
 
 The KV caches (KV): per attention layer and KV head linear groups of kp + 1 objects of the tile size T (``decode.kv``:
 64 positions per group at head_dim 128), a sliding-window layer's after a guard of the window's groups (``GUARD``: the
-prefill reads a window before a position from there on); then per layer and KV head a ring of two slots of T bytes with
-the exact V values of the open records (``decode.vring``).
+prefill reads a window before a position from there on); past ``WRAP`` groups of capacity a sliding-window layer's is a
+ring of ``WRAP`` groups (``CacheKind.wrap``: a step's window read in two fills, the prefill's chunks within one turn of
+it, its guard a copy of the ring's last groups when a chunk's window reaches back over the wrap); then per layer and KV
+head a ring of two slots of T bytes with the exact V values of the open records (``decode.vring``).
 
 The conv regions (KV, per conv layer and column, ``lfm.conv``) hold the layer's taps and its history: the 6 rows before
 the last step's first token and that step's rows; a step takes its window from the accepted count of the last one on
@@ -88,6 +90,8 @@ from .image import CH, LfmImage
 PHASES = {"conv": ("in", "conv", "out", "gate_up", "down"), "attn": ("qkv", "att", "o", "gate_up", "down")}
 CHAIN = 2  # columns per KV head
 KV_PAD = 4096  # positions past the caches (the last layer's): the prefill's slices of a cache
+WRAP = 128  # groups of a sliding-window cache's ring (8192 positions: two of the prefill's largest chunks, so a prompt
+# from position 0 runs its chunks whole), past which capacity it is one
 KINDS = ("swa", "full")  # the cache kinds: token object t = SLOTS kind + a, of the sub-step from slot a on
 
 
@@ -96,7 +100,9 @@ class LfmOverlay(AttentionOverlay):
     one reads x), ``vocab``: LM rows (default: the vocabulary), ``max_positions``: the caches' capacity, ``kv_k``: the
     caches' K precision ("single": one bfp16 block per 8 dims, "hilo": hi + lo blocks), ``weights``: the image's buffer
     allocated ahead, ``sequences``: the sequences whose caches and conv histories the device holds
-    (``ModelOverlay.select``)."""
+    (``ModelOverlay.select``), ``wrap``: the sliding-window caches' ring (groups; 0: linear; default: ``WRAP`` past that
+    capacity), which stops their size growing with ``max_positions`` (its guard a copy of the ring's last groups when a
+    prefill chunk's window reaches back over the wrap: ``AttentionOverlay.mirror``)."""
 
     CONFIG, IMAGE = LfmConfig, LfmImage
     CHAIN = CHAIN
@@ -105,7 +111,7 @@ class LfmOverlay(AttentionOverlay):
 
     def __init__(self, gguf: GGUFFile, *, layers: list[int] | None = None, vocab: int | None = None,
                  max_positions: int = 4096, kv_k: str = "single", weights: WeightBuffer | None = None,
-                 sequences: int = 1):
+                 sequences: int = 1, wrap: int | None = None):
         super().__init__(gguf, layers=layers, vocab=vocab, kv_k=kv_k, weights=weights, sequences=sequences)
         cfg, img = self.cfg, self.image
         assert cfg.num_key_value_heads * CHAIN == COLS and cfg.conv_width == CV.WIDTH
@@ -123,8 +129,10 @@ class LfmOverlay(AttentionOverlay):
         self.guard = cfg.sliding_window // self.pg  # (groups before a sliding-window cache's first one)
         full = -(-max_positions // self.pg)
         self.max_positions = full * self.pg
-        self.kinds = (CacheKind(hd=self.hd, pg=self.pg, groups=self.guard + full, guard=self.guard,
-                                window=cfg.sliding_window),
+        wrap = (WRAP if full > WRAP else 0) if wrap is None else wrap
+        assert not wrap or self.guard < wrap < full, (wrap, full)
+        self.kinds = (CacheKind(hd=self.hd, pg=self.pg, groups=self.guard + (wrap or full), guard=self.guard,
+                                window=cfg.sliding_window, wrap=wrap),
                       CacheKind(hd=self.hd, pg=self.pg, groups=full))
         self.uses = {L: CacheUse(kind=KINDS.index(self.kind(L)), source=L, ring=L)
                      for L in self.layers if self.kind(L) != "conv"}

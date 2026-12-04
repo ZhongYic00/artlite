@@ -61,8 +61,10 @@ Memory:
 - The weights the NPU streams (QAD-Q4_0: 1.07 GB; Q4_K_M: 1.12 GB; the LM head is the token embedding, Q6_K) are
   re-laid-out into a device buffer at load, in memory, at their quantization's size. Nothing is written to disk.
 - The KV cache: 109 MB at 8192 positions, 1.68 GB at 131072 (K as one bfp16 block per 8 dimensions; `--kv-k hilo`: hi
-  + lo blocks). The sliding-window layers' caches are linear in the positions too (the prefill writes and reads them
-  as the decode does).
+  + lo blocks). The sliding-window layers' caches (5) are a ring of 128 groups (8192 positions, 49 MB, 73 with hilo)
+  past that capacity, so they stop growing with the context: the 6 full layers' linear caches take 0.91 GB of the
+  131072 positions' 1.68 GB, and 0.95 GB with the ring (``wrap``: the ring's groups; 0 keeps them linear; a smaller
+  ring leaves the prefill smaller chunks, which must stay within one turn of it).
 
 Speed and accuracy (Strix Halo):
 

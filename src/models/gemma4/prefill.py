@@ -21,6 +21,11 @@ panels (PXR: a ``plain`` norm of a zero delta, x unchanged) -> PP. Per layer L (
   token rows (E: the token lookup alone, ``GemmaHost.layer_rows``); proj GEMM -> P; norm ``post`` with the output
   scale: x = (x + norm(P) post_norm) layer_output_scale, xn = norm(x) of the next layer's attn_norm.
 
+A sliding-window cache's ring (``overlay.WRAP``) is written through ``CacheKind.wrap``'s slots: a chunk never crosses
+the ring's wrap (``fits``), and its window's history before its first group is the ring's or its guard's, which the host
+copies from the ring's last groups before the chunk (``AttentionOverlay.mirror``). The window read itself is unchanged
+(slots ``slot(chunk) - 16 .. slot(chunk)``): the guard is the slots before the ring's slot 0.
+
 The last layer stops after its attention prep (its cache is all the prefill leaves). The first layer's input norm
 (``in``) starts the chunk.
 
@@ -137,15 +142,16 @@ class GemmaPrefill(ChunkPrefill):
         self.n_p = ResidualNormOperator(T=SUB, E=H, mode="post", eps=eps, d_pitch=dp, scale=True)
         self.ple = PleOperator(T=SUB, pitch=self.ple_plan.layout.pitch, eps=eps * H)
         self.hds = sorted({cfg.head_dim(L) for L in own})
+        self.wrap = ov.kinds[0].wrap  # (the sliding-window caches' ring: a chunk within one turn)
         self.kind = {hd: AP.kind_of(cfg, hd, ov.at.kp) for hd in self.hds}
         self.cs_rows = ov.max_positions + self.MAX_T
         self.kv_bytes = {cfg.head_dim(L): ov.kv_bytes(L) for L in own}
         pad = KV_PAD // 16 * ov.G * AP.OBJ  # (the KV arguments past a layer's caches: the overlay's padding at the end)
         self.prep = {hd: AP.GemmaPrepOperator(T=SUB, cfg=cfg, hd=hd, layout=self.plans[(next(
             L for L in own if cfg.head_dim(L) == hd), "qkv")].layout, kv_bytes=self.kv_bytes[hd],
-            cs_positions=self.cs_rows, kp=ov.at.kp) for hd in self.hds}
+            cs_positions=self.cs_rows, kp=ov.at.kp, wrap=self.wrap if self.kind[hd].swa else 0) for hd in self.hds}
         self.attn = {(hd, T): AP.GemmaAttnOperator(T=T, cfg=cfg, hd=hd, kv_bytes=self.kv_bytes[hd], kv_pad=pad,
-                                                   kp=ov.at.kp) for hd in self.hds for T in self.sizes}
+                                                   kp=ov.at.kp, wrap=self.wrap if self.kind[hd].swa else 0) for hd in self.hds for T in self.sizes}
         self._starts: dict[int, list[int]] = {}  # (per chunk size: its layers' first items, ``_layer_starts``)
         self._rows()
         self._library()
@@ -157,6 +163,7 @@ class GemmaPrefill(ChunkPrefill):
         assert own == ov.layers[:len(own)], "the own-cache layers first"
         self.layers = self.kv_layers = own
         self.hds = sorted({cfg.head_dim(L) for L in own})
+        self.wrap = ov.kinds[0].wrap  # (the sliding-window caches' ring: a chunk within one turn)
         self.kh = PG.input_k(img, ("q", "k", "v", "gate", "up", "pgate"))
         assert self.kh == H, "the norms' bf16 blocks: the GEMMs' K"
         self.d_pitch = dp = PG.d_pitch(img, t)
@@ -206,10 +213,10 @@ class GemmaPrefill(ChunkPrefill):
         pad = KV_PAD // 16 * ov.G * AP.OBJ
         self.preps = {(hd, v): AP.GemmaPrepOperator(T=v, cfg=cfg, hd=hd, layout=self.plans[(next(
             L for L in own if cfg.head_dim(L) == hd), "qkv")].layout, kv_bytes=self.kv_bytes[hd],
-            cs_positions=self.cs_rows, kp=ov.at.kp) for hd in self.hds for v in vs}
+            cs_positions=self.cs_rows, kp=ov.at.kp, wrap=self.wrap if self.kind[hd].swa else 0) for hd in self.hds for v in vs}
         self.prep = {hd: self.preps[(hd, t)] for hd in self.hds}  # (``params``: every block size's)
         self.attn = {(hd, T): AP.GemmaAttnOperator(T=T, cfg=cfg, hd=hd, kv_bytes=self.kv_bytes[hd], kv_pad=pad,
-                                                   kp=ov.at.kp) for hd in self.hds for T in self.sizes}
+                                                   kp=ov.at.kp, wrap=self.wrap if self.kind[hd].swa else 0) for hd in self.hds for T in self.sizes}
         self._starts: dict[int, list[int]] = {}
         self._rows()
         self._library()
@@ -540,6 +547,12 @@ class GemmaPrefill(ChunkPrefill):
                 out |= self.attn[(hd, T)].params(p0)
         return out
 
+    def fits(self, T: int, p0: int) -> bool:
+        """(and within one turn of the sliding-window caches' ring: their window's history before the chunk is the
+        ring's or its guard's, ``AttentionOverlay.mirror``)"""
+        kind = self.ov.kinds[0]
+        return super().fits(T, p0) and kind.turns(p0 // kind.pg, -(-T // kind.pg))
+
     def residual(self, i: int) -> np.ndarray:
         """Row i of the last chunk's residual stream (hidden,) fp32 where the chunk leaves it: the input of the last
         layer (which only writes its cache here). A decode step from that layer on (``GemmaOverlay.step(start=)``)
@@ -570,6 +583,7 @@ class GemmaPrefill(ChunkPrefill):
             hooks = {self._ple_at(T): lambda: self._write_e(e.result(), n, T)}
         else:
             self._write_e(e, n, T)
+        self.ov.mirror(p0)  # (a ring's window before the chunk across its wrap: the guard)
         self._launch(T, p0, self.params(T, p0), hooks)
 
     def hook_points(self, T: int, p0: int, *, first: bool) -> tuple[int, ...]:

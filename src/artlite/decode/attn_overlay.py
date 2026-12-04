@@ -105,7 +105,7 @@ class CacheKind:
     ``pg`` the positions of a group, ``groups`` the groups of a KV head's cache (a ``guard`` included: the groups before
     the first position's, which a sliding window's prefill attention reads from there on), ``window`` the attention
     window in positions (0: none), ``wrap`` the groups of a sliding-window cache kept as a ring (group g at slot g % wrap,
-    its guard a copy of the slots before slot 0: ``slot``, ``fills``; 0: linear)."""
+    its guard a copy of the slots before slot 0: ``slot``, ``fills``, ``turns``, ``needs_mirror``; 0: linear)."""
 
     hd: int
     pg: int
@@ -117,6 +117,18 @@ class CacheKind:
     def slot(self, g: int) -> int:
         """The slot of group g (a ring: g % wrap)."""
         return g % self.wrap if self.wrap else g
+
+    def turns(self, g0: int, n: int) -> bool:
+        """Whether groups g0 .. g0 + n - 1 lie within one turn of a ring: a prefill chunk's groups are written to
+        contiguous slots (``PrepOperator``'s ``P_KV``/``P_KVR``) and its window's history read as one range from its
+        first group's slot's ``guard`` before it; a chunk across the wrap would overwrite a group its own attention reads.
+        Linear: always."""
+        return not self.wrap or g0 % self.wrap + n <= self.wrap
+
+    def needs_mirror(self, g0: int) -> bool:
+        """Whether a chunk at group g0 reads its window's groups before the ring's slot 0: those are the guard's, copied
+        from the ring's last slots (``mirror``)."""
+        return bool(self.wrap) and g0 >= self.wrap and g0 % self.wrap < self.guard
 
     def at(self, off: int, gb: int) -> int:
         """A byte offset from group 0 of a KV head's linear cache (groups of gb bytes) -> its offset in this cache."""
@@ -744,7 +756,7 @@ class AttentionOverlay(ModelOverlay):
         for L in self.kv_off:
             kind = self.kinds[self.uses[L].kind]
             g0 = p0 // kind.pg
-            if not kind.wrap or g0 < kind.wrap or g0 % kind.wrap >= kind.guard:
+            if not kind.needs_mirror(g0):
                 continue
             n = kind.guard * gb
             for h in range(self.kv_heads):

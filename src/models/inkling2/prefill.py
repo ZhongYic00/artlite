@@ -641,8 +641,8 @@ class InklingPrefill(ChunkPrefill):
     def fits(self, T: int, p0: int) -> bool:
         """(and within one turn of the sliding-window caches' ring: its window's history before the chunk is the ring's
         or its guard's, ``AttentionOverlay.mirror``)"""
-        w, pg = self.wrap, self.shape.pg
-        return super().fits(T, p0) and (not w or (p0 // pg) % w + -(-T // pg) <= w)
+        pg = self.shape.pg
+        return super().fits(T, p0) and self.ov.kinds[0].turns(p0 // pg, -(-T // pg))
 
     @staticmethod
     def ring(max_positions: int) -> int:

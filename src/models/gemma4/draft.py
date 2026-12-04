@@ -254,7 +254,7 @@ class GemmaDraft:
         self.rows = img.logit_rows().astype(np.int32)
         self._pos: tuple[int, int] | None = None  # (the sequence and position the cache fills were patched for)
         self._tr: Transaction | None = None
-        self._fills: list[tuple[int, int, int]] = []  # (BD word index, layer, column) of the cache fills
+        self._fills: list[tuple[list[int], int, int]] = []  # (BD words, layer, column) of the cache fills (a ring's two)
         self._tails: list[tuple[int, int, int]] = []  # (the same) of the chain ends' tail fills
         self._tkey: tuple | None = None  # (the sequence, position and record modes the tail fills were patched for)
         self._plan()
@@ -394,8 +394,10 @@ class GemmaDraft:
         """Layer L's attention: per column its range of the model's cache (A, patched per position), the KV head's
         region (X); o from the chain's end (D)."""
         dev, hd = self.ov.dev, self.image.hd[L]
+        kind = self.ov.kinds[0 if self.image.swa[L] else 1]
         for c in range(COLS):
-            at = seq.fill("A", c, dev.address("KV", self.ov.kv_off[self.src[L]]), self.T)
+            at = [seq.fill("A", c, dev.address("KV", self.ov.kv_off[self.src[L]]), self.T)
+                  for _ in range(2 if kind.wrap else 1)]
             self._fills.append((at, L, c))
             if c % AT.QH == AT.QH - 1:  # (the chain's end: the tail objects, one fill each)
                 self._tails += [(seq.fill("A", c, dev.address("KV", self.ov.ring_off[self.src[L]]), self.T), L, c)
@@ -461,9 +463,14 @@ class GemmaDraft:
             act[self.tok + kind * XB + 4 * META:][:cs.nbytes] = cs.view(np.uint8).reshape(-1)
         dev.flush("DACT", self.tok, 2 * XB)
         kv0 = dev.address("KV")
-        f = np.array([(at, *fills[(0 if self.image.swa[L] else 1, c)], ov.kv_base(self.src[L], c // AT.QH))
-                      for at, L, c in self._fills], np.int64)
-        ov._bd_words(self._tr.words, f[:, 0], kv0 + f[:, 3] + f[:, 1] * T, f[:, 2] * T)
+        rows = []  # (BD word, address, bytes): a column's range (a ring's: two)
+        for at, L, c in self._fills:
+            kind = 0 if self.image.swa[L] else 1
+            base = ov.kv_base(self.src[L], c // AT.QH)
+            rows += [(a, base + fo * T, fn * T) for a, (fo, fn) in
+                     zip(at, ov.kinds[kind].fills(*fills[(kind, c)], ov.G), strict=True)]
+        a = np.array(rows, np.int64)
+        ov._bd_words(self._tr.words, a[:, 0], kv0 + a[:, 1], a[:, 2])
         self._pos = (ov.seq, pos)
 
     def _tail_fills(self, pos: int) -> bool:
@@ -480,8 +487,9 @@ class GemmaDraft:
         kv0, act = dev.address("KV"), dev.view("DACT")
         for at, L, c in self._tails:  # (the record of pos - 1)
             src, h = self.src[L], c // AT.QH
-            a = ov.kv_base(src, h) + ov.v_offset(0 if self.image.swa[L] else 1, pos - 1) if rec[src] else \
-                ov.ring(src, h) + ((pos - 1) >> 3 & 1) * T
+            kind = ov.kinds[0 if self.image.swa[L] else 1]
+            a = ov.kv_base(src, h) + kind.at(ov.v_offset(0 if self.image.swa[L] else 1, pos - 1), ov.G * T) \
+                if rec[src] else ov.ring(src, h) + ((pos - 1) >> 3 & 1) * T
             ov._bd_words(self._tr.words, np.array([at]), np.array([kv0 + a]), np.array([T]))
         words = np.array([off // 4 + M_ATREC for off in self.att.values()], np.int64)
         act.view(np.int32)[words] = [int(rec[self.src[L]]) for L, _ in self.att]

@@ -153,13 +153,17 @@ class GemmaPrepOperator(ArtcOperator):
     pfx = kernel_prefix("g4ap")
 
     def __init__(self, *, T: int, cfg: GemmaConfig, hd: int, layout: Layout, kv_bytes: int, cs_positions: int,
-                 kp: int = 2):
-        """``kp``: the cache's K panels per record (2: hi + lo, 1: single)."""
+                 kp: int = 2, wrap: int = 0):
+        """``kp``: the cache's K panels per record (2: hi + lo, 1: single); ``wrap``: a sliding-window cache a ring of
+        that many groups (``decode.attn_overlay.CacheKind.wrap``: group g at slot g % wrap, a chunk within one turn of
+        it), its guard the groups before slot 0."""
         assert cfg.num_attention_heads == COLS and all(k == COLS // QH for k in cfg.kv_heads)
         self.kind = kind_of(cfg, hd, kp)
         # (a PARO checkpoint's layout: separate k and v, each column a quarter of its KV head's K and V)
         assert T % 32 == 0 and T // 8 <= MAX_BD_ITER and ({"q", "kv"} <= set(layout.off) or {"q", "k", "v"} <= set(layout.off))
+        assert not wrap or self.kind.swa, (wrap, hd)
         self.T, self.cfg, self.layout, self.kv_bytes, self.cs_positions = T, cfg, layout, kv_bytes, cs_positions
+        self.wrap = wrap
         super().__init__()
 
     def workspace(self) -> dict[str, int]:
@@ -193,10 +197,13 @@ class GemmaPrepOperator(ArtcOperator):
                 ArgSpec("out", (COLS // QH * self.kv_bytes // 2,), bfloat16)]
 
     def params(self, p0: int, guard: int) -> dict[str, int]:
-        """The scratchpad parameters of a chunk at position p0 (``guard``: the cache's groups before group 0)."""
+        """The scratchpad parameters of a chunk at position p0 (``guard``: the cache's groups before group 0; a ring: the
+        chunk's slot, ``guard`` the groups before its slot 0)."""
         k = self.kind
         assert p0 % 32 == 0 and p0 + self.T <= self.cs_positions
-        return {QA_CS[k.hd]: 4 * k.rot * p0, QA_KV[k.hd]: k.group // 2 * (guard + p0 // k.pg)}
+        g = p0 // k.pg
+        assert not self.wrap or g % self.wrap + self.T // k.pg <= self.wrap, (p0, self.T, "a chunk across the ring")
+        return {QA_CS[k.hd]: 4 * k.rot * p0, QA_KV[k.hd]: k.group // 2 * (guard + (g % self.wrap if self.wrap else g))}
 
     def get_mlir_artifact(self) -> Module:
         p, T, lay, k = self.pfx, self.T, self.layout, self.kind
@@ -318,13 +325,16 @@ class GemmaAttnOperator(ArtcOperator):
     pfx = kernel_prefix("g4aa")
 
     def __init__(self, *, T: int, cfg: GemmaConfig, hd: int, kv_bytes: int, kv_pad: int = 0, kp: int = 2,
-                 ablate: tuple[str, ...] = ()):
+                 ablate: tuple[str, ...] = (), wrap: int = 0):
         """``kv_pad``: bytes of the KV argument past the last head's cache (the walks of a chunk near the cache's end
         may reach past its tail: their parameters' range); ``kp``: the cache's K panels per record (2: hi + lo, 1:
-        single); ``ablate`` (timing experiments, wrong results): kernel bodies compiled out ("qk", "soft", "pv")."""
+        single); ``ablate`` (timing experiments, wrong results): kernel bodies compiled out ("qk", "soft", "pv");
+        ``wrap``: a sliding-window cache a ring of that many groups (``GemmaPrepOperator``'s), the window read from the
+        pass's slot on (its ``guard`` the slots before the ring's slot 0)."""
         assert cfg.num_attention_heads == COLS and all(k == COLS // QH for k in cfg.kv_heads)
         self.kind = kind_of(cfg, hd, kp)
         assert not self.kind.swa or cfg.sliding_window == (WINDOW_GROUPS - 1) * 32
+        assert not wrap or (self.kind.swa and wrap >= WINDOW_GROUPS), (wrap, hd)
         # query blocks of 8 per core and pass (head_dim 256: two, 64-query passes; 512: one, L1)
         self.qb = 2 if self.kind.swa else 1
         self.pq = 32 * self.qb  # queries per pass
@@ -332,6 +342,7 @@ class GemmaAttnOperator(ArtcOperator):
         assert T % 32 == 0 and self.n_pass <= MAX_BD_ITER
         self.wg = WINDOW_GROUPS + self.qb - 1  # (the groups a sliding-window pass streams)
         self.T, self.cfg, self.kv_bytes, self.kv_pad, self.ablate = T, cfg, kv_bytes, kv_pad, tuple(ablate)
+        self.wrap = wrap
         super().__init__()
 
     def workspace(self) -> dict[str, int]:
@@ -357,9 +368,13 @@ class GemmaAttnOperator(ArtcOperator):
                 ArgSpec("out", (self.n_pass * self.pq * COLS * hd * 9 // 16,), bfloat16)]
 
     def params(self, p0: int) -> dict[str, int]:
+        """The scratchpad parameters of a chunk at p0 (a ring: the read starts at its first pass's slot, ``QA_P32`` the
+        absolute position its masks count from)."""
         assert p0 % 32 == 0
+        g = p0 // 32
         if self.kind.swa:
-            return {QA_P32: p0 // 32, QA_SW: self.kind.group // 2 * (p0 // 32)}
+            assert not self.wrap or g % self.wrap + -(-self.T // 32) <= self.wrap, (p0, self.T, "a chunk across the ring")
+            return {QA_P32: g, QA_SW: self.kind.group // 2 * (g % self.wrap if self.wrap else g)}
         return {QA_P8: p0 // 8, QA_FN: p0 // 16 + 2, QA_FO: self.kind.group // 2 * (p0 // 16 + 2)}
 
     def get_mlir_artifact(self) -> Module:

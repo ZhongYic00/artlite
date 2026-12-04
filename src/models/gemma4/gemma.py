@@ -60,12 +60,20 @@ from .tokenizer import GemmaTokenizer, chat_prompt
 class NpuGemma(OverlayModel):
     """The model on the NPU and the host side of a token.
 
-    ``capacity``: the positions the caches hold (48.4 KB per position: the 20 sliding-window layers' linear caches and
-    the 4 full layers'; ``kv_k`` "single": 32.3 KB); ``prefill``: prompts in chunks through the prefill (else as decode
-    steps); ``drafter``: the multi-token-prediction drafter's GGUF file ("": ``mtp-<model file>`` next to the model,
-    when it is there; None: none); ``kv_k``: the caches' K precision ("hilo": bfp16 hi + lo blocks, "single": one block
-    per 8 dims); ``sequences``: the sequences the device holds, each with KV caches of ``capacity`` positions
-    (``lanes``: the model of each; their generations share decode steps)."""
+    ``capacity``: the positions the caches hold (the 4 full layers' caches: 13.5 KB a position, and the 20
+    sliding-window layers': a ring of ``overlay.WRAP`` groups, 159 MB at any capacity -- 48.4 KB a position while they
+    are linear, up to the ring's 4096; ``kv_k`` "single": 9 and 106 MB); ``prefill``: prompts in chunks through the
+    prefill (else as decode steps); ``drafter``: the multi-token-prediction drafter's GGUF file ("": ``mtp-<model
+    file>`` next to the model, when it is there; None: none); ``kv_k``: the caches' K precision ("hilo": bfp16 hi + lo
+    blocks, "single": one block per 8 dims); ``sequences``: the sequences the device holds, each with KV caches of
+    ``capacity`` positions (``lanes``: the model of each; their generations share decode steps); ``wrap``: the
+    sliding-window caches' ring (``GemmaOverlay``'s; groups)."""
+
+    @property
+    def recurrent(self) -> bool:
+        """(sliding-window caches as rings, ``GemmaOverlay``'s past ``WRAP`` groups: the sequence goes back only to a
+        checkpoint, which holds their windows)"""
+        return self.overlay.wraps
 
     STEP_COST = (1.0, 1.03, 1.07, 1.09)  # (E4B Q4_0 at 1K)
     P_CACHE = 1024  # tokens whose per-layer projections are kept (21 KB each: ``steps``)
@@ -76,7 +84,7 @@ class NpuGemma(OverlayModel):
     _resid: np.ndarray | None = None
 
     def __init__(self, gguf: GGUFFile, *, capacity: int = 4096, threads: int = 8, prefill: bool = True,
-                 drafter: str | None = "", kv_k: str = "hilo", sequences: int = 1):
+                 drafter: str | None = "", kv_k: str = "hilo", sequences: int = 1, wrap: int | None = None):
         self.gguf = gguf
         self.host = GemmaHost(gguf, threads=threads)
         # (token -> its per-layer projection, bf16 bits: every lane's; a lane's lookup and another's eviction: the lock)
@@ -88,7 +96,7 @@ class NpuGemma(OverlayModel):
         if capacity > self.cfg.max_position_embeddings:
             raise ValueError(f"capacity {capacity} exceeds the model's context of {self.cfg.max_position_embeddings}")
         self.capacity = capacity
-        self.overlay = GemmaOverlay(gguf, max_positions=capacity + BATCH, kv_k=kv_k, sequences=sequences)
+        self.overlay = GemmaOverlay(gguf, max_positions=capacity + BATCH, kv_k=kv_k, sequences=sequences, wrap=wrap)
         self.prefill = GemmaPrefill(self.overlay) if prefill else None
         path = assistant_of(gguf.path) if drafter == "" else drafter
         self.drafter: GemmaDraft | None = None  # (OverlayModel's)

@@ -42,6 +42,11 @@ Each own-cache layer keeps per KV head a ring of two slots (``ring``, after the 
 open records (``attn``); the host tracks which records they hold (``decode.vring.VRing``: a step continues from the
 last step's positions, at most that step's length back, as the generation loop's rejected drafts do).
 
+A sliding-window layer's cache is linear in the positions up to ``WRAP`` groups and a ring of ``WRAP`` groups past that
+capacity (``CacheKind.wrap``: a step's window read in two fills, the prefill's chunks within one turn of it, its guard
+a copy of the ring's last groups when a chunk's window reaches back over the wrap): 20 layers of 2 KV heads at 33.75 KB
+a position become 159 MB at any context, against 1.10 GB at 32K positions.
+
 Several sequences (``sequences``: each keeps its caches and rings in a separate KV buffer, ``ModelOverlay.select``): a
 step's slots may belong to several sequences (``step``'s parts), and each sequence's slots run as separate sub-steps in
 both cache kinds (``_join``). Every slot's logits and residual are those of a step of one of its sequence, bit for bit.
@@ -94,6 +99,8 @@ PLE_PHASE = (-1, "ple")  # (E2B / E4B: the per-layer projection, the step's firs
 GUARD = 16  # cache groups before a sliding-window cache's first one (the prefill attention reads its window's 16
 # groups before a position from there on, also before position 0: positions it masks)
 KV_PAD = 2048  # positions past the caches (the last layer's): the prefill's sub-chunk slices of a cache
+WRAP = 128  # groups of a sliding-window cache's ring (4096 positions: two of the prefill's largest chunks, so a prompt
+# from position 0 runs its chunks whole), past which capacity it is one
 
 
 class GemmaOverlay(GemmaParo, AttentionOverlay):
@@ -102,7 +109,9 @@ class GemmaOverlay(GemmaParo, AttentionOverlay):
     capacity, ``kv_k``: the caches' K precision ("hilo": bfp16 hi + lo blocks; "single": one block per 8 dims),
     ``weights``: the image's buffer allocated ahead, ``sequences``: the sequences whose caches the device holds
     (``ModelOverlay.select``). Two cache kinds (sliding-window: 0, full: 1); a layer without K / V projections reads the
-    cache of the last layer of its kind that has them."""
+    cache of the last layer of its kind that has them. ``wrap``: the sliding-window caches' ring (groups; 0: linear;
+    default: ``WRAP`` past that capacity), which stops their size growing with ``max_positions`` (its guard a copy of
+    the ring's last groups when a prefill chunk's window reaches back over the wrap: ``AttentionOverlay.mirror``)."""
 
     CONFIG, IMAGE = GemmaConfig, GemmaImage
     CHAIN = AT.QH
@@ -110,7 +119,7 @@ class GemmaOverlay(GemmaParo, AttentionOverlay):
 
     def __init__(self, gguf: GGUFFile, *, layers: list[int] | None = None, vocab: int | None = None,
                  max_positions: int = 4096, kv_k: str = "hilo", weights: WeightBuffer | None = None,
-                 sequences: int = 1):
+                 sequences: int = 1, wrap: int | None = None):
         super().__init__(gguf, layers=layers, vocab=vocab, kv_k=kv_k, weights=weights, sequences=sequences)
         cfg, img = self.cfg, self.image
         assert self.T == TILE_BYTES
@@ -130,8 +139,11 @@ class GemmaOverlay(GemmaParo, AttentionOverlay):
         assert GUARD * pg_s == cfg.sliding_window
         n_full = -(-max_positions // pg_f)
         self.max_positions = n_full * pg_f
-        n_swa = GUARD + -(-self.max_positions // pg_s)  # (a sliding-window cache: linear, after its guard)
-        self.kinds = (CacheKind(hd=256, pg=pg_s, groups=n_swa, guard=GUARD, window=cfg.sliding_window),
+        swa = -(-self.max_positions // pg_s)  # (the sliding-window caches' groups per KV head, linear)
+        wrap = (WRAP if swa > WRAP else 0) if wrap is None else wrap
+        assert not wrap or GUARD < wrap < swa, (wrap, swa)
+        self.kinds = (CacheKind(hd=256, pg=pg_s, groups=GUARD + (wrap or swa), guard=GUARD,
+                                window=cfg.sliding_window, wrap=wrap),
                       CacheKind(hd=512, pg=pg_f, groups=n_full))
         self.uses = {L: CacheUse(kind=0 if cfg.swa[L] else 1, source=cfg.kv_source(L), ring=cfg.kv_source(L))
                      for L in self.layers}
