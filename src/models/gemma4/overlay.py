@@ -220,7 +220,10 @@ class GemmaOverlay(GemmaParo, AttentionOverlay):
         own = [L for L in self.layers if cfg.kv_source(L) == L]
         for L in self.layers:
             assert cfg.kv_source(L) in own, f"layer {L} attends to the cache of layer {cfg.kv_source(L)}"
-        self._plan_caches(own, pad=KV_PAD // min(self.at.pg.values()) * self.G * self.T)
+        # (the KV padding past the caches holds the prefill's parameter room: a ring's slots reach `wrap` groups past
+        # the first, so its arguments extend that far at a chunk's end)
+        self._plan_caches(own, pad=(KV_PAD + (self.kinds[0].wrap or 0) * self.at.pg[256]) // min(self.at.pg.values())
+                          * self.G * self.T)
         self._sizes()
         if not self.paro:
             self._plan_headers()

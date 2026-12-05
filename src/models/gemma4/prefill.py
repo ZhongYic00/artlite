@@ -103,6 +103,11 @@ class GemmaPrefill(ChunkPrefill):
     SUB, MAX_T, NAME, KV_PAD = SUB, MAX_T, "gemma_prefill", KV_PAD
 
     def __init__(self, overlay: GemmaOverlay, *, sizes: tuple[int, ...] = SIZES):
+        self.wrap = overlay.kinds[0].wrap
+        # (a ring's slots reach `wrap` groups past the first: the preps' and the attention's KV arguments extend that
+        # far at a chunk's end, and the overlay's KV padding holds them)
+        pg_s = overlay.at.pg[256]
+        self.KV_PAD = KV_PAD + (self.wrap or 0) * pg_s
         self.paro = overlay.paro
         if self.paro:  # (module docstring's "PARO")
             self.SUB, self.MAX_T = PARO_SUB, PARO_SIZES[-1]
@@ -146,7 +151,7 @@ class GemmaPrefill(ChunkPrefill):
         self.kind = {hd: AP.kind_of(cfg, hd, ov.at.kp) for hd in self.hds}
         self.cs_rows = ov.max_positions + self.MAX_T
         self.kv_bytes = {cfg.head_dim(L): ov.kv_bytes(L) for L in own}
-        pad = KV_PAD // 16 * ov.G * AP.OBJ  # (the KV arguments past a layer's caches: the overlay's padding at the end)
+        pad = self.KV_PAD // 16 * ov.G * AP.OBJ  # (the KV arguments past a layer's caches: the overlay's padding)
         self.prep = {hd: AP.GemmaPrepOperator(T=SUB, cfg=cfg, hd=hd, layout=self.plans[(next(
             L for L in own if cfg.head_dim(L) == hd), "qkv")].layout, kv_bytes=self.kv_bytes[hd],
             cs_positions=self.cs_rows, kp=ov.at.kp, wrap=self.wrap if self.kind[hd].swa else 0) for hd in self.hds}
@@ -210,7 +215,7 @@ class GemmaPrefill(ChunkPrefill):
         self.kind = {hd: AP.kind_of(cfg, hd, ov.at.kp) for hd in self.hds}
         self.cs_rows = ov.max_positions + self.MAX_T
         self.kv_bytes = {cfg.head_dim(L): ov.kv_bytes(L) for L in own}
-        pad = KV_PAD // 16 * ov.G * AP.OBJ
+        pad = self.KV_PAD // 16 * ov.G * AP.OBJ
         self.preps = {(hd, v): AP.GemmaPrepOperator(T=v, cfg=cfg, hd=hd, layout=self.plans[(next(
             L for L in own if cfg.head_dim(L) == hd), "qkv")].layout, kv_bytes=self.kv_bytes[hd],
             cs_positions=self.cs_rows, kp=ov.at.kp, wrap=self.wrap if self.kind[hd].swa else 0) for hd in self.hds for v in vs}

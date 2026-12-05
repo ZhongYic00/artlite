@@ -111,21 +111,25 @@ class LfmPrefill(ChunkPrefill):
         N0's largest prefill rounding on chats)."""
         ov = overlay
         s = PA.Shape(ov.hd, ov.nh // 2, ov.kp, ov.T, 1, 2 if precise else 1, per=2, gate=True)
+        self.wrap = ov.kinds[0].wrap  # (the sliding-window caches' ring: a chunk within one turn of it)
+        # (the KV padding must also give the ring's slots room: a parameter offsets a cache by up to ``wrap`` groups, and
+        # mlir-aie admits a parameter only as far past a transfer's buffer as the buffer's own padding allows)
+        self.KV_PAD = KV_PAD + (self.wrap or 0) * s.pg
         super().__init__(overlay, tuple(t for t in sizes if t % ov.pg == 0))
         self.layers = ov.layers
         self.kv_layers = [L for L in self.layers if ov.kind(L) != "conv"]
         self.shape = s
         self.group = s.pg
         self.cs_rows = ov.max_positions + MAX_T
-        self.pad = KV_PAD // s.pg * s.group  # (the KV arguments past a layer's caches: the overlay's padding)
+        self.pad = self.KV_PAD // s.pg * s.group  # (the KV arguments past a layer's caches: the overlay's padding)
         # (the preps': a sub-chunk's groups, so that P_KV's one range, a sub-chunk's prep's, reaches a SMALL chunk at
-        # the caches' end; their slices start a block's groups apart, within the rings and KV_PAD past the caches)
-        self.prep_pad = SUB // s.pg * s.group
+        # the caches' end; their slices start a block's groups apart, within the rings and KV_PAD past the caches;
+        # a ring's slots reach ``wrap`` groups past the first: the parameter's own range)
+        self.prep_pad = (SUB // s.pg + (self.wrap or 0)) * s.group
         kinds = sorted({ov.kind(L) for L in self.kv_layers})
         self.kv_bytes = {ov.kind(L): ov.kv_bytes(L) for L in self.kv_layers}  # (per KV head, a guard included)
         self.kv0 = {"swa": ov.guard * s.group, "full": 0}
         self.win = {"swa": self.cfg.sliding_window, "full": 0}
-        self.wrap = ov.kinds[0].wrap  # (the sliding-window caches' ring: a chunk within one turn of it)
         self._starts: dict[int, list[int]] = {}  # (per chunk size: its layers' first items, ``_layer_starts``)
         self._norm_ops: dict[tuple, ResidualNormOperator] = {}  # (one object per distinct norm)
         self.big = BIG if BIG * COLS * PG.d_pitch(self.img, BIG) <= D_STRIDE else BIG // 2

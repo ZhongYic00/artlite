@@ -177,7 +177,9 @@ class LfmOverlay(AttentionOverlay):
         # object of the sub-step from slot a on (its token SLOTS kind + a)
         self.att_reg = {(L, h): take("ACT", 2 * SLOTS * XB) for L in att for h in range(self.kv_heads)}
         self.rows_reg = {(L, c): take("ACT", CV.rows_bytes()) for L in convs for c in range(COLS)}
-        self._plan_caches(att, pad=KV_PAD // self.pg * self.G * self.T)
+        # (the KV padding past the caches holds the prefill's parameter room: a ring's slots reach `wrap` groups past
+        # the first, so its arguments extend that far at a chunk's end)
+        self._plan_caches(att, pad=(KV_PAD + (self.kinds[0].wrap or 0) * self.pg) // self.pg * self.G * self.T)
         self.conv_reg = {(L, c): take("KV", CV.region_bytes()) for L in convs for c in range(COLS)}  # (a sequence's)
         self._sizes()
         self._plan_headers()
