@@ -127,6 +127,8 @@ class LfmPrefill(ChunkPrefill):
         # a ring's slots reach ``wrap`` groups past the first: the parameter's own range)
         self.prep_pad = (SUB // s.pg + (self.wrap or 0)) * s.group
         kinds = sorted({ov.kind(L) for L in self.kv_layers})
+
+
         self.kv_bytes = {ov.kind(L): ov.kv_bytes(L) for L in self.kv_layers}  # (per KV head, a guard included)
         self.kv0 = {"swa": ov.guard * s.group, "full": 0}
         self.win = {"swa": self.cfg.sliding_window, "full": 0}
@@ -138,8 +140,7 @@ class LfmPrefill(ChunkPrefill):
         self.plans = self.ops[SUB].plans if SUB in self.ops else self.ops[max(self.ops)].plans
         self.nc = not self.cfg.causal  # (the full layers' attention non-causal: d1)
         self.attn = {(k, T): PA.AttnOperator(T=T, shape=s, kv_bytes=self.kv_bytes[k], kv_pad=self.pad, sub=self._pt(T),
-                                             swa=self.win[k], kv0=self.kv0[k], causal=k != "full" or not self.nc,
-                                             wrap=self.wrap if k == "swa" else 0)
+                                             swa=self.win[k], kv0=self.kv0[k], causal=k != "full" or not self.nc, **self._wrap_kw(k))
                      for k in kinds for T in self.sizes}
         self.conv = {T: ConvPrefillOperator(T=T, pitch=self.ops[self._t(T)].pitch["in"]) for T in self.sizes}
         self._rows()
@@ -158,6 +159,10 @@ class LfmPrefill(ChunkPrefill):
     def _phases(self, L: int) -> tuple[str, ...]:
         """Layer L's GEMM phases."""
         return ("in", "out", "gate_up", "down") if self.ov.kind(L) == "conv" else ("qkv", "o", "gate_up", "down")
+
+    def _wrap_kw(self, k: str) -> dict[str, int]:
+        """A ring's prep and attention only: a linear cache's operators stay what they were (the ledger's designs)."""
+        return {"wrap": self.wrap} if self.wrap and k == "swa" else {}
 
     def _ops(self, t: int, gemms: dict[str, object]) -> _Ops:
         """The operators of sub-chunks of t tokens (the input projections' of qt: SUB in BIG ones)."""
@@ -186,7 +191,7 @@ class LfmPrefill(ChunkPrefill):
                 if (k, lay.key, pt) not in preps:
                     preps[(k, lay.key, pt)] = PA.PrepOperator(
                         T=pt, shape=self.shape, layout=lay, kv_bytes=self.kv_bytes[k], cs_positions=self.cs_rows,
-                        kv_pad=self.prep_pad, norm=True, eps=eps, kv0=self.kv0[k], wrap=self.wrap if k == "swa" else 0)
+                        kv_pad=self.prep_pad, norm=True, eps=eps, kv0=self.kv0[k], **self._wrap_kw(k))
         return _Ops(plans, qt, pitch, dp, f_part, n_in, norms, preps)
 
     def _norms(self, n: int, dp: int) -> tuple[ResidualNormOperator, ResidualNormOperator]:

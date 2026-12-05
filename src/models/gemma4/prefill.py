@@ -154,12 +154,16 @@ class GemmaPrefill(ChunkPrefill):
         pad = self.KV_PAD // 16 * ov.G * AP.OBJ  # (the KV arguments past a layer's caches: the overlay's padding)
         self.prep = {hd: AP.GemmaPrepOperator(T=SUB, cfg=cfg, hd=hd, layout=self.plans[(next(
             L for L in own if cfg.head_dim(L) == hd), "qkv")].layout, kv_bytes=self.kv_bytes[hd],
-            cs_positions=self.cs_rows, kp=ov.at.kp, wrap=self.wrap if self.kind[hd].swa else 0) for hd in self.hds}
+            cs_positions=self.cs_rows, kp=ov.at.kp, **self._wrap_kw(hd)) for hd in self.hds}
         self.attn = {(hd, T): AP.GemmaAttnOperator(T=T, cfg=cfg, hd=hd, kv_bytes=self.kv_bytes[hd], kv_pad=pad,
-                                                   kp=ov.at.kp, wrap=self.wrap if self.kind[hd].swa else 0) for hd in self.hds for T in self.sizes}
+                                                   kp=ov.at.kp, **self._wrap_kw(hd)) for hd in self.hds for T in self.sizes}
         self._starts: dict[int, list[int]] = {}  # (per chunk size: its layers' first items, ``_layer_starts``)
         self._rows()
         self._library()
+
+    def _wrap_kw(self, hd: int) -> dict[str, int]:
+        """A ring's prep and attention only: a linear cache's operators stay what they were (the ledger's designs)."""
+        return {"wrap": self.wrap} if self.wrap and self.kind[hd].swa else {}
 
     def _paro_init(self) -> None:
         """A PARO checkpoint's operators (module docstring's "PARO")."""
@@ -218,10 +222,10 @@ class GemmaPrefill(ChunkPrefill):
         pad = self.KV_PAD // 16 * ov.G * AP.OBJ
         self.preps = {(hd, v): AP.GemmaPrepOperator(T=v, cfg=cfg, hd=hd, layout=self.plans[(next(
             L for L in own if cfg.head_dim(L) == hd), "qkv")].layout, kv_bytes=self.kv_bytes[hd],
-            cs_positions=self.cs_rows, kp=ov.at.kp, wrap=self.wrap if self.kind[hd].swa else 0) for hd in self.hds for v in vs}
+            cs_positions=self.cs_rows, kp=ov.at.kp, **self._wrap_kw(hd)) for hd in self.hds for v in vs}
         self.prep = {hd: self.preps[(hd, t)] for hd in self.hds}  # (``params``: every block size's)
         self.attn = {(hd, T): AP.GemmaAttnOperator(T=T, cfg=cfg, hd=hd, kv_bytes=self.kv_bytes[hd], kv_pad=pad,
-                                                   kp=ov.at.kp, wrap=self.wrap if self.kind[hd].swa else 0) for hd in self.hds for T in self.sizes}
+                                                   kp=ov.at.kp, **self._wrap_kw(hd)) for hd in self.hds for T in self.sizes}
         self._starts: dict[int, list[int]] = {}
         self._rows()
         self._library()
