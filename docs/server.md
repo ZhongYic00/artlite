@@ -711,6 +711,7 @@ Generation:
 | `--spec-draft-n-max N` | draft tokens per step at most, as [artlite-cli](cli.md)'s; a request's `speculative.n_max` lowers it for its generation |
 | `--moe-slots N` | an MoE model's experts per layer in the weights on the NPU, as [artlite-cli](cli.md#text)'s (default 0: all of them) |
 | `--moe-prefetch K` | with `--moe-slots`: K extra slots per layer for the predicted experts, as [artlite-cli](cli.md#text)'s (default 0: off) |
+| `--moe-willneed` | with `--moe-prefetch`: MADV_WILLNEED the predicted experts' rows into the file cache, as [artlite-cli](cli.md#text)'s (default off) |
 | `--moe-prewarm FILE` | with `--moe-slots`: the hot experts (JSON), as [artlite-cli](cli.md#text)'s |
 | `--moe-slot-plan FILE` | per-layer slots (JSON), as [artlite-cli](cli.md#text)'s |
 | `--moe-route-trace FILE` | with an expert pool: append the decode routing (`{layer, experts}`) of every cut to FILE as JSONL, for `moe_order` |

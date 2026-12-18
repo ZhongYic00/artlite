@@ -47,7 +47,7 @@ from ml_dtypes import bfloat16
 from .. import _native, portable
 from ..decode.image import _pack_tiles
 from ..decode.protocol import packed_slots
-from ..gguf_model import GGUFFile
+from ..gguf_model import GGUFFile, _hint
 from ..operators.design import COLS
 from . import route as MR
 
@@ -105,6 +105,9 @@ class ExpertPool:
         self.prefetched = self.prefetch_misses = 0  # (the decode's lookahead: experts predicted, misses packed)
         self.prefetch_s = 0.0
         self.prefetch_reused = 0  # (predicted experts that a demand found resident)
+        self.wn_experts = self.wn_ranges = self.wn_bytes = 0  # (the lookahead's MADV_WILLNEED hints)
+        self.wn_s = 0.0
+        self._parts_cache: dict[int, list] = {}
         self.prewarmed = 0
         self.layer_uses = dict.fromkeys(self.layers, 0)
         self.layer_misses = dict.fromkeys(self.layers, 0)
@@ -160,6 +163,78 @@ class ExpertPool:
     # ------------------------------------------------------------------
     # The decode's lookahead prefetch (the host side, ``Cuts``)
     # ------------------------------------------------------------------
+
+    def _hint_parts(self, L: int, blocks: list[tuple]) -> list[tuple[tuple[str, ...], list[np.ndarray], np.ndarray]]:
+        """``expert_blocks``' parts for the hint: per part its tensor names, the packer's raw rows (``x[10]``) and its
+        ``x[11]`` rows (2 E, n: the halves' rows in the part's tensor stack, -1 padding). The wire order is
+        ``expert_blocks``': a slab region's block per part of ``Block.parts`` (one for a gate / up pair, one for a
+        down)."""
+        if L not in self._parts_cache:
+            out, xs = [], iter(blocks)
+            for r in self.img.slabs:
+                if r.layer != L:
+                    continue
+                for b in r.blocks:
+                    ps = (b.parts(self.img.tensor(b.tensors[0]).rows) if hasattr(b, "parts")
+                          else [(None, 0, 0, b.tensors, None)])
+                    for _fmt, _R, _rt, names, _rows in ps:
+                        _, x = next(xs)
+                        assert len(names) == len(x[10]), (r.name, names, len(x[10]))
+                        out.append((tuple(names), x[10], np.asarray(x[11], np.int64)))
+            self._parts_cache[L] = out
+        return self._parts_cache[L]
+
+    def willneed(self, L: int, experts: np.ndarray) -> float:
+        """Ask the kernel to read into the file cache, now, the pages of layer L's ``experts`` rows (MADV_WILLNEED: per
+        tensor, the experts' rows coalesced into contiguous runs); returns its seconds. The hint only reads ahead: the
+        pack's reads, the slots and the counters are as without it."""
+        ids = np.unique(np.asarray(experts, np.int64))
+        if ids.size == 0:
+            return 0.0
+        t0 = time.perf_counter()
+        if L not in self._blocks:
+            self._blocks[L] = self.img.expert_blocks(L)
+        runs: list[tuple[np.ndarray, int, int]] = []  # (file mapping, file offset, bytes); adjacent ranges merged
+        ix = (2 * ids[:, None] + np.arange(2)).ravel()
+        for names, raws, rows in self._hint_parts(L, self._blocks[L]):
+            sel = rows[ix]  # (a part's halves: rows[2 e], rows[2 e + 1]; padding -1)
+            sel = sel[sel >= 0]
+            if sel.size == 0:
+                continue
+            if len(names) > 1:  # (each name's rows in the part's stack: its own tensor's rows, k0 .. k1)
+                cuts = np.cumsum([0, *(raw.shape[0] for raw in raws)])
+                parts = [(n, raw, int(k0), int(k1)) for n, raw, k0, k1 in zip(names, raws, cuts[:-1], cuts[1:])]
+            else:
+                parts = [(names[0], raws[0], 0, int(raws[0].shape[0]))]
+            for name, raw, k0, k1 in parts:
+                rsel = sel[(sel >= k0) & (sel < k1)]
+                if rsel.size == 0:
+                    continue
+                rsel = np.sort(rsel) - k0
+                rsel = rsel[np.r_[True, rsel[1:] != rsel[:-1]]] if rsel.size > 1 else rsel
+                m = self.gguf._mapped(name)
+                if m is None:
+                    continue
+                data, off, size = m
+                stride, width = int(raw.strides[0]), int(raw.shape[1])
+                d = np.flatnonzero(np.diff(rsel) != 1)
+                starts, ends = rsel[np.r_[0, d + 1]], rsel[np.r_[d, rsel.size - 1]] + 1
+                a = starts * stride + off
+                b = (ends - 1) * stride + width + off
+                ok = b <= off + size
+                for lo, hi in zip(a[ok].tolist(), b[ok].tolist(), strict=True):
+                    n = hi - lo
+                    if runs and runs[-1][0] is data and runs[-1][1] + runs[-1][2] == lo:
+                        runs[-1] = (data, runs[-1][1], runs[-1][2] + n)
+                    else:
+                        runs.append((data, lo, n))
+        for data, lo, nbytes in runs:
+            _hint(data, "willneed", lo, nbytes)
+        self.wn_experts += len(ids)
+        self.wn_ranges += len(runs)
+        self.wn_bytes += sum(n for _, _, n in runs)
+        self.wn_s += time.perf_counter() - t0
+        return self.wn_s
 
     def prefetch(self, L: int, experts: np.ndarray) -> float:
         """Pack layer L's predicted experts (distinct ids) into its slots, as ``serve`` does for the demand but without
@@ -376,6 +451,9 @@ class ExpertPool:
         if self.prefetched:
             out += (f"; lookahead {self.prefetched} predicted, {self.prefetch_misses} packed, "
                     f"{self.prefetch_reused} reused by demand in {self.prefetch_s:.2f} s")
+        if self.wn_experts:
+            out += (f"; willneed {self.wn_experts} experts in {self.wn_ranges} ranges "
+                    f"({self.wn_bytes / 1e6:.1f} MB) in {self.wn_s:.2f} s")
         return out
 
 
@@ -388,13 +466,14 @@ class Cuts:
 
     def __init__(self, pool: ExpertPool, dev: Any, cp: dict[int, int], pitch: int, slots: int, *,
                  moe_in: dict[int, tuple[int, int]] | None = None, packed: bool = False, prefetch: int = 0,
-                 horizon: int = 1, trace: str | None = None):
+                 horizon: int = 1, trace: str | None = None, willneed: bool = False):
         self.pool, self.dev = pool, dev
         self._slots = slots
         self.moe_in = moe_in or {}
         self.packed = packed
         self.prefetch = prefetch
         self.horizon = horizon
+        self.willneed = willneed  # (MADV_WILLNEED the predicted experts' rows into the file cache before the pack)
         self.S = 1
         self._trace_path = trace
         self._predicted_ids: dict[int, np.ndarray] = {}
@@ -533,6 +612,11 @@ class Cuts:
                 continue
             arr = np.asarray(ids, np.int64)
             self._predicted_ids[t] = arr
+            if self.willneed:  # (the hint first: the pack's page faults then find the rows cached or in flight; sync)
+                try:
+                    self.pool.willneed(t, arr)
+                except (OSError, RuntimeError, ValueError, _native.Error):
+                    pass  # (a hint: a failure does not stop the demand, as ``_wait``'s)
             self._jobs[t] = self.pool.submit_prefetch(t, arr)
 
 

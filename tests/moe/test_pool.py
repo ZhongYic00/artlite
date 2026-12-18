@@ -272,6 +272,82 @@ def test_place() -> None:
             assert not out[at - 64:at].any() and not out[at + n:at + n + 64].any()
 
 
+def test_willneed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A layer's predicted experts' source rows are hinted to the kernel (MADV_WILLNEED) as one range per contiguous
+    run of rows of each tensor (a gate / up pair's two tensors and the down; padding rows skipped); the hint touches
+    no slot and counts in the pool's counters."""
+    E, C = 16, 8
+    pool = Recorded(C=C, E=E, layers=(0, 3))
+    gate, up, down = (f"blk.3.ffn_{n}_exps.weight" for n in ("gate", "up", "down"))
+    # (the image's slabs for layer 3: a gate / up block of 2 tensors and a down block, with 2 rows a half and padding)
+    x_gu = [None] * 12
+    x_gu[10] = [np.zeros((64, 4), np.uint8), np.zeros((64, 4), np.uint8)]
+    x_gu[11] = np.array([[*np.arange(2 * k, 2 * k + 2), *(64 + np.arange(2 * k, 2 * k + 2)), -1]
+                         for k in range(2 * E)], np.int64)
+    x_down = [None] * 12
+    x_down[10] = [np.zeros((64, 4), np.uint8)]
+    x_down[11] = np.array([[*np.arange(2 * k, 2 * k + 2), -1] for k in range(2 * E)], np.int64)
+    slabs = [SimpleNamespace(layer=3, blocks=[SimpleNamespace(tensors=(gate, up)),
+                                              SimpleNamespace(tensors=(down,))])]
+    pool.img.slabs = slabs
+    blocks = [(SimpleNamespace(name="exp_gu"), tuple(x_gu)), (SimpleNamespace(name="exp_down"), tuple(x_down))]
+    pool.img.expert_blocks = lambda L: blocks if L == 3 else []
+    base = {gate: 100, up: 1000, down: 2000}
+    pool.gguf._mapped = lambda name: (np.zeros(10000, np.uint8), base[name], 1000)
+    calls: list[str] = []
+    def hint(data: np.ndarray, kind: str, off: int, nbytes: int) -> None:
+        assert kind == "willneed" and int(off) >= 0 and int(off) + int(nbytes) <= len(data)
+        calls.append(f"{off}:{nbytes}")
+    monkeypatch.setattr(P, "_hint", hint)
+    pool.willneed(3, np.array([5, 2]))
+    assert pool.wn_experts == 2 and pool.wn_ranges == 6 and pool.wn_bytes == 6 * 16
+    want = sorted(f"{base[name] + row * 4}:16" for name in (gate, up, down) for row in (8, 20))
+    assert sorted(calls) == want
+    assert pool.slot[3].tolist() == [-1] * E and pool.done == []  # (a hint: nothing packed, no slot changed)
+    calls.clear()
+    pool.willneed(3, np.array([], np.int64))
+    assert calls == [] and pool.wn_experts == 2
+
+
+def test_prefetch_willneed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A cut's lookahead hints the predicted experts' rows before it submits their pack to the pool's worker; a hint
+    failure leaves the prefetch job in place."""
+    E, C = 16, 8
+    pool = Recorded(C=C, E=E, layers=(0, 3))
+    pool.img.cfg = None
+    pitch = 320
+    cp = {0: 1024, 3: 1024 + 2 * COLS * pitch}
+    off, K = 64, 16
+    dev = SimpleNamespace(act=np.zeros(off + 2 * 4 * K + 4 * COLS * pitch + 2048, np.uint8))
+    dev.view = lambda name: dev.act
+    dev.flush_lines = lambda name, offsets: None
+    dev.fetch = lambda name, o, n: None
+    seen: list[tuple[int, list[int]]] = []
+    monkeypatch.setattr(pool, "willneed", lambda L, ids: seen.append((L, np.asarray(ids).tolist())) or 0.0)
+    cuts = P.Cuts(pool, dev, cp, pitch, 4, moe_in={0: (off, K), 3: (off, K)}, prefetch=2, willneed=True)
+    x = np.zeros((1, K), np.float32); x[0, 0] = 1.0
+    from artlite.decode.protocol import interleave
+    dev.act[off:off + 2 * 4 * K] = interleave(x, 4).view(np.uint8).reshape(-1)
+    w = np.zeros((E, K), np.float32); w[2, 0] = 5; w[5, 0] = 4; w[7, 0] = 1
+    cuts._router_w[3] = w
+    cuts.S = 1
+    cuts._start_prefetch(0)
+    assert seen == [(3, [2, 5])]
+    fut = cuts._jobs.pop(3, None)
+    assert fut is not None
+    fut.result()
+    # (a failing hint does not stop the pack's job)
+    def bad(L: int, ids: np.ndarray) -> float:
+        raise OSError("madvise failed")
+    monkeypatch.setattr(pool, "willneed", bad)
+    cuts._jobs.clear()
+    cuts._start_prefetch(0)
+    fut = cuts._jobs.pop(3, None)
+    assert fut is not None
+    fut.result()
+    assert pool.slot[3][2] >= 0
+
+
 def test_prefetch(monkeypatch: pytest.MonkeyPatch) -> None:
     """A cut predicts the next MoE layer's experts from its router input x and the next layer's router weights and
     packs them on the pool's worker while the NPU runs the next part; a demand that finds them resident packs nothing."""

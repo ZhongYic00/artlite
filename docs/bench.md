@@ -48,6 +48,7 @@ largest test (`n_ctx` in the results). `backends` is `NPU` and `gpu_info` is the
 | `--spec-type TYPE`, `-md FILE` | the model's drafter, as [artlite-cli](cli.md)'s (a qwen35 model's prompt chunks also write its drafter's caches) |
 | `--moe-slots N` | an MoE model's experts per layer in the weights on the NPU, as [artlite-cli](cli.md#text)'s (default 0: all of them) |
 | `--moe-prefetch K` | with `--moe-slots`: K extra slots per layer for the predicted experts, as [artlite-cli](cli.md#text)'s (default 0: off) |
+| `--moe-willneed` | with `--moe-prefetch`: MADV_WILLNEED the predicted experts' rows into the file cache, as [artlite-cli](cli.md#text)'s (default off) |
 | `--moe-prewarm FILE` | with `--moe-slots`: the hot experts (JSON), as [artlite-cli](cli.md#text)'s |
 | `--moe-slot-plan FILE` | per-layer slots (JSON), as [artlite-cli](cli.md#text)'s |
 | `--moe-route-trace FILE` | with an expert pool: append the decode routing (`{layer, experts}`) of every cut to FILE as JSONL, for `moe_order` |

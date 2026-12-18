@@ -117,6 +117,9 @@ def arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--moe-prefetch", type=int, metavar="K",
                    help="with --moe-slots: K extra slots per layer for the experts predicted for the next MoE layer "
                    "(packed while the NPU runs the previous ones; default: 0, off)")
+    p.add_argument("--moe-willneed", action="store_true",
+                   help="with --moe-prefetch: MADV_WILLNEED the predicted experts' rows into the file pages before "
+                   "the pool's worker packs them (default: off)")
     p.add_argument("--moe-prewarm", metavar="FILE",
                    help="with --moe-slots: a JSON {layer: [expert ids]} (hot experts first, `moe.pool`'s "
                    "`prewarm`): the pool's slots start filled with them")
@@ -364,7 +367,8 @@ def main(argv: list[str] | None = None) -> None:
             model = open_model(path, **spec_options(args),
                                **({"moe_slots": args.moe_slots, "moe_prefetch": args.moe_prefetch,
                                    "moe_prewarm": args.moe_prewarm, "moe_slot_plan": args.moe_slot_plan,
-                                   "moe_route_trace": args.moe_route_trace, "moe_io_threads": args.moe_io_threads}
+                                   "moe_route_trace": args.moe_route_trace, "moe_io_threads": args.moe_io_threads,
+                                   "moe_willneed": args.moe_willneed}
                                   if (args.moe_slots or args.moe_slot_plan) else {}))
             npu = model.load(capacity=capacity)
         except (OSError, ValueError, NotImplementedError) as e:

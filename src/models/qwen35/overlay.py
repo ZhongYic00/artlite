@@ -203,7 +203,8 @@ class QwenOverlay(ParoSteps, ModelOverlay):
                  max_positions: int = 4096, weights: WeightBuffer | None = None, formats: tuple[str, ...] = (),
                  image: QwenImage | None = None, slots: int | None = None, gu: frozenset[int] = frozenset(),
                  drafts: bool | None = None, sequences: int = 1, taps: tuple[int, ...] = (), prefetch: int = 0,
-                 prewarm: str | None = None, route_trace: str | None = None, io_threads: int = 0):
+                 prewarm: str | None = None, route_trace: str | None = None, io_threads: int = 0,
+                 willneed: bool = False):
         """slots: a step's token slots at most (default ``slots_of``, ``drafts``: whether a drafter's steps of several
         tokens run, default: whether the file has its own MTP layer); taps: a DFlash2 drafter's (a PARO checkpoint's: the
         layers whose input goes out as a plain copy too, ``paro_steps``; the image's ``taps``)."""
@@ -215,6 +216,7 @@ class QwenOverlay(ParoSteps, ModelOverlay):
         self.prewarm = prewarm
         self.route_trace = route_trace
         self.io_threads = io_threads
+        self.willneed = willneed
         cfg, img = self.cfg, self.image
         self.paro = img.paro  # (a PARO checkpoint's rotated inputs: ``paro_steps``)
         self.taps = tuple(L for L in taps if L in self.layers) if self.paro else ()
@@ -620,7 +622,7 @@ class QwenOverlay(ParoSteps, ModelOverlay):
                     moe_in[L] = (regs[0].off + regs[0].x0, regs[0].K)
             self.dev.cuts = Cuts(self.expert_pool, self.dev, self.cp, cp_bytes(self.SLOTS) + XB, self.SLOTS,
                                  moe_in=moe_in, packed=self.op.packed, prefetch=self.prefetch,
-                                 trace=self.route_trace)
+                                 trace=self.route_trace, willneed=self.willneed)
         for s in range(1, self.sequences):
             self.select(s)
             self.reset()

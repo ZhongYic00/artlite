@@ -93,6 +93,9 @@ def arg_parser(*, env: bool = True) -> argparse.ArgumentParser:
     gen.add_argument("--moe-prefetch", type=int, metavar="K",
                      help="with --moe-slots: K extra slots per layer for the experts predicted for the next MoE layer "
                      "(packed while the NPU runs the previous ones; default: 0, off)")
+    gen.add_argument("--moe-willneed", action="store_true",
+                     help="with --moe-prefetch: MADV_WILLNEED the predicted experts' rows into the file pages before "
+                     "the pool's worker packs them (default: off)")
     gen.add_argument("--moe-prewarm", metavar="FILE",
                      help="with --moe-slots: a JSON {layer: [expert ids]} (hot experts first): the pool's slots start "
                      "filled with them")
