@@ -56,6 +56,7 @@ generation speeds go to stderr.
 | `--kv-k single`, `--kv-k hilo` | the KV cache's K precision (Llama, Qwen3, Gemma 4, LFM3), below |
 | `--moe-slots N` | an MoE model's experts per layer in the weights on the NPU (Qwen4 35B-A3B, Qwen3.6 35B-A3B; default 0: all of them), the others packed from the model file when a token routes to them: less memory, below |
 | `--moe-prefetch K` | with `--moe-slots`: K extra slots per layer for the experts the next MoE layer is predicted to route to (its router weights on this layer's router input), packed while the NPU runs the layer before; default 0: off |
+| `--moe-willneed` | with `--moe-prefetch`: MADV_WILLNEED the predicted experts' rows into the file cache before the pool's worker packs them; default off |
 | `--moe-prewarm FILE` | with `--moe-slots`: a JSON `{layer: [expert ids]}` (hot experts first): the pool's slots start filled with them and packed at load |
 | `--moe-slot-plan FILE` | like `--moe-slots`, per layer: a JSON `{layer: slots}` (every layer listed; with `--moe-prefetch` each gets K more) |
 | `--moe-route-trace FILE` | with an expert pool: append the decode routing (`{layer, experts}`) of every cut to FILE as JSONL, for `moe_order` |
@@ -108,6 +109,24 @@ of 8K tokens or more takes about as long as with all experts in memory (8K: 5.6 
 shorter ones 1.1-1.25x as long (1K: 1.15 s instead of 1.05); the first prompt after loading also fills the slots
 (1K: 1.4 s). A miss costs ~0.2 ms while the system's file cache holds the model file, ~1.4 ms read from the disk; the
 summary on stderr counts them. It runs one sequence at a time.
+
+`--moe-sidecar PATH` (experimental, not wired into the runtime yet: the CLI does not accept the option, and no runtime
+read path uses a sidecar): an offline-baked packed-expert sidecar, one contiguous 4096-aligned entry per hot expert in
+the pool's slot layout (each entry is what `ExpertPool.pack` writes into a slot, so an O_DIRECT read into an aligned
+staging buffer can be copied to a slot unchanged). The next step is the O_DIRECT read path in `ExpertPool`; experts
+not baked fall back to the pack-from-GGUF path. Bake and inspect it with:
+
+    python -m models.moe_sidecar build -m Qwen4-...-00001-of-00002.gguf --slots 128 \
+        --out sidecar.bin --manifest sidecar.json --experts-file prewarm.json [--threads 8]
+    python -m models.moe_sidecar inspect --manifest sidecar.json
+    python -m models.moe_sidecar verify --manifest sidecar.json [--full | --spot N | --experts L:e,...] [--check-model]
+
+`--experts-file` is the `--moe-prewarm` JSON `{layer: [expert ids]}` (ranked; at most the layer's slots; layers not
+listed bake nothing; without it the first `slots` experts of each layer). `--slot-plan FILE` takes a per-layer
+`{layer: slots}` JSON like `--moe-slot-plan`. An existing sidecar or manifest is not overwritten without `--force`.
+Qwen4 35B-A3B UD-IQ4_XS: 1,781,760 bytes an entry (40 layers x 256 experts full = ~18 GB; 128 slots x 40 layers =
+~9.1 GB); the manifest records the model's GGUF files (name, size, inode, mtime ns, split count), the slot layout,
+and per entry `{layer, expert, offset, nbytes, crc32}` (zlib CRC32 over `nbytes`; entries 4096-aligned).
 
 ## Images
 
