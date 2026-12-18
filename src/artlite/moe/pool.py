@@ -31,7 +31,14 @@ A pack reads the tensors' rows through the file's mapping (from the page cache, 
 tensors' pages back after (``GGUFFile.release``: whole tensors, as a page fault maps the pages around the expert's too):
 the process's RSS does not grow with the experts it read. From the page cache an expert packs in ~0.12 ms in a chunk's
 batch and ~0.21 ms alone in a decode step, from the disk in ~1.4 ms (scattered reads of 0.6 MB, ~1.3 GB/s on Strix
-Halo's SSD)."""
+Halo's SSD).
+
+The sidecar (``--moe-sidecar``, built offline by ``models.moe_sidecar``): the hot experts packed as slot runs in one
+binary file, each 4096-byte aligned with a CRC32. A pack serves the experts the sidecar has from it (buffered
+``pread`` into the slot, or with ``--moe-direct`` ``O_DIRECT`` through a 4096-byte aligned staging buffer, then a
+copy), the others by the original path (the GGUF mapping, ``_pack_tiles``); the file's pages are given back only for
+the fallback packs. The manifest is checked against the image and the GGUF at the pool's creation
+(``load_sidecar``: layout, slots, ``run_bytes``, slab regions, model files)."""
 
 import json
 import os
@@ -50,6 +57,7 @@ from ..decode.protocol import packed_slots
 from ..gguf_model import GGUFFile, _hint
 from ..operators.design import COLS
 from . import route as MR
+from .sidecar import Sidecar, SidecarReader, load_sidecar
 
 # a miss's pack: one expert's tiles (1.78 MB of UD-IQ4_XS) in items of 64 rows on up to 12 threads, one a core
 # (Strix Halo: ~0.17 ms from the page cache; 8 threads of 128 rows ~0.22)
@@ -78,9 +86,28 @@ class ExpertPool:
     """The slots of a pooled image (``image.pool`` C per MoE layer) in its buffer ``out`` (uint8; ``base``: its device
     address): which expert each slot holds, an LRU clock per slot, the packs."""
 
-    def __init__(self, image: Any, gguf: GGUFFile, out: np.ndarray, base: int, *, threads: int = 0):
+    def __init__(self, image: Any, gguf: GGUFFile, out: np.ndarray, base: int, *, threads: int = 0,
+                 sidecar: str | Sidecar | None = None, direct: bool = False):
         assert image.pool > 0 and image.slabs, "an image of an expert pool"
         self.img, self.gguf, self.out, self.base = image, gguf, out, base
+        # (the sidecar manifest checked against this image and this GGUF, and its reader; None: no sidecar)
+        self.sidecar: Sidecar | None = None
+        self.sidecar_reader: SidecarReader | None = None
+        if sidecar is not None:
+            if isinstance(sidecar, Sidecar):  # (a manifest loaded for another image: checked against this one)
+                sidecar.check_image(image)
+                self.sidecar = sidecar
+            else:
+                self.sidecar = load_sidecar(sidecar, image=image, gguf=gguf)
+            self.sidecar_reader = self.sidecar.reader(direct=direct)
+            self.direct = bool(direct)
+        else:
+            self.direct = False
+        # (the packs' experts served by the sidecar, those packed by the original path; the sidecar's seconds, the
+        # fallback packs' seconds)
+        self.sidecar_s = 0.0
+        self.sidecar_hits = self.sidecar_fallback = 0
+        self.fallback_s = 0.0
         self.E = image.slabs[0].cols // 2
         self.layers = list(dict.fromkeys(r.layer for r in image.slabs))
         self.layer_C = {L: (image.pool_of(L) if hasattr(image, "pool_of") else image.pool) for L in self.layers}
@@ -141,12 +168,27 @@ class ExpertPool:
         if not experts:
             return 0.0
         t0 = time.perf_counter()
-        if L not in self._blocks:
-            self._blocks[L] = self.img.expert_blocks(L)
-        kw = {"threads": self.threads, "item_rows": PACK_ROWS} if few else {}
-        _pack_tiles(self.out, self.img.place(self._blocks[L], experts), **kw)
-        with self._pages_lock:
-            self._mapped.add(L)
+        rest: list[tuple[int, int]] = experts
+        if self.sidecar_reader is not None:
+            hit = [(e, at) for e, at in experts if (L, e) in self.sidecar.entries]
+            rest = [(e, at) for e, at in experts if (L, e) not in self.sidecar.entries]
+            if hit:  # (the sidecar's entries: buffered pread or O_DIRECT into an aligned staging buffer, then a copy)
+                t1 = time.perf_counter()
+                for e, at in hit:
+                    en = self.sidecar.entries[(L, e)]
+                    self.sidecar_reader.read_into(en, self.out[at:at + en.nbytes])
+                self.sidecar_s += time.perf_counter() - t1
+            self.sidecar_hits += len(hit)
+            self.sidecar_fallback += len(experts) - len(hit)
+        if rest:  # (the experts the sidecar does not hold: the original path, from the GGUF mapping)
+            t1 = time.perf_counter()
+            if L not in self._blocks:
+                self._blocks[L] = self.img.expert_blocks(L)
+            kw = {"threads": self.threads, "item_rows": PACK_ROWS} if few else {}
+            _pack_tiles(self.out, self.img.place(self._blocks[L], rest), **kw)
+            with self._pages_lock:
+                self._mapped.add(L)
+            self.fallback_s += time.perf_counter() - t1
         if release:
             self.release()
         return time.perf_counter() - t0
@@ -454,6 +496,18 @@ class ExpertPool:
         if self.wn_experts:
             out += (f"; willneed {self.wn_experts} experts in {self.wn_ranges} ranges "
                     f"({self.wn_bytes / 1e6:.1f} MB) in {self.wn_s:.2f} s")
+        if self.sidecar_reader is not None:
+            r = self.sidecar_reader
+            out += (f"; sidecar {self.sidecar_hits} of {self.sidecar_hits + self.sidecar_fallback} packs: "
+                    f"{r.bytes / 1e6:.1f} MB in {self.sidecar_s:.2f} s "
+                    f"({r.bytes / 1e6 / max(self.sidecar_s, 1e-9):.0f} MB/s), fallback {self.sidecar_fallback} "
+                    f"packs in {self.fallback_s:.2f} s, {r.crc_checked} CRC checked")
+            if r.want_direct:
+                if r.direct:
+                    out += (f"; O_DIRECT {r.dio_reads} reads ({r.dio_bytes / 1e6:.1f} MB), buffered "
+                            f"{r.buffered_reads} ({r.buffered_bytes / 1e6:.1f} MB)")
+                else:
+                    out += f"; O_DIRECT fallback to buffered ({r.direct_reason})"
         return out
 
 

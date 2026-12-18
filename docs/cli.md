@@ -61,6 +61,8 @@ generation speeds go to stderr.
 | `--moe-slot-plan FILE` | like `--moe-slots`, per layer: a JSON `{layer: slots}` (every layer listed; with `--moe-prefetch` each gets K more) |
 | `--moe-route-trace FILE` | with an expert pool: append the decode routing (`{layer, experts}`) of every cut to FILE as JSONL, for `moe_order` |
 | `--moe-io-threads N` | with an expert pool: worker pack threads (default 0: half the CPUs, at most 12) |
+| `--moe-sidecar MANIFEST` | with an expert pool: a packed expert sidecar's JSON manifest (`models.moe_sidecar build`): the experts it holds are read from its binary (slot runs, CRC32 checked once) instead of the model file; checked against the image's slot layout and the model's GGUF files at load; experts it does not hold fall back to packing from the GGUF, below |
+| `--moe-direct` | with `--moe-sidecar`: read the sidecar's entries with `O_DIRECT` (4096-byte aligned staging buffer, `preadv`, then a copy to the slot); if the filesystem refuses it the reader latches the buffered path and reports the fallback; default: buffered `pread` |
 | `--mmproj FILE` | the vision or speech encoder's file (Qwen3.5 / 3.6 / 3.8: `mmproj-<model>-BF16.gguf`, or a checkpoint directory: its vision tower; MiniCPM-V 4.7: `mmproj-model-f16.gguf`; LFM3-VL-2B: `mmproj-LFM3-VL-2B-BF16.gguf`; LFM3-Audio-2B: `mmproj-LFM3-Audio-2B-Q8_0.gguf`; LFM3-Omni-2B: `mmproj-LFM3-Omni-2B-Q8_0.gguf`; Inkling 2 Mini: `mmproj-F16.gguf`): images, videos or audio in the prompt |
 | `--image FILE` | an image (repeatable), where the prompt has `<__media__>` (llama.cpp's marker), else before it ([Qwen](models/qwen35.md#images-qwen35--36--38-qwen4), [MiniCPM-V 4.7](models/qwen35.md#images-minicpm-v-47), [LFM3-VL-2B](models/lfm3.md#lfm3-vl-2b-images), [Inkling 2](models/inkling2.md#images)) |
 | `--video FILE` | a video (repeatable; [LFM3-VL-2B, LFM3-Omni-2B](models/lfm3.md#videos); FFmpeg's `ffmpeg` and `ffprobe` on PATH), where the prompt has `<__media__>`, else before it, after the images; LFM3-Omni hears its soundtrack |
@@ -110,11 +112,18 @@ shorter ones 1.1-1.25x as long (1K: 1.15 s instead of 1.05); the first prompt af
 (1K: 1.4 s). A miss costs ~0.2 ms while the system's file cache holds the model file, ~1.4 ms read from the disk; the
 summary on stderr counts them. It runs one sequence at a time.
 
-`--moe-sidecar PATH` (experimental, not wired into the runtime yet: the CLI does not accept the option, and no runtime
-read path uses a sidecar): an offline-baked packed-expert sidecar, one contiguous 4096-aligned entry per hot expert in
-the pool's slot layout (each entry is what `ExpertPool.pack` writes into a slot, so an O_DIRECT read into an aligned
-staging buffer can be copied to a slot unchanged). The next step is the O_DIRECT read path in `ExpertPool`; experts
-not baked fall back to the pack-from-GGUF path. Bake and inspect it with:
+`--moe-sidecar MANIFEST` is an offline-baked packed-expert sidecar: one contiguous 4096-aligned entry per hot expert
+in the pool's slot layout (each entry is what `ExpertPool.pack` writes into a slot, so a read into a 4096-aligned
+staging buffer is copied to a slot unchanged), with a CRC32 per entry. The pool's packs serve the experts it holds from
+the sidecar (buffered `pread`, or `--moe-direct`: an `O_DIRECT` descriptor into the aligned staging buffer, then the
+copy; the slot buffer's address is not assumed aligned) and the others by the pack-from-GGUF path; the manifest is
+checked against the image (layers, slots, `run_bytes`, slab regions, expert count) and the model's GGUF files (name,
+size, inode, mtime) at load, and an entry outside the file, a short read or a CRC32 mismatch is an error (the pack
+fails; the slot keeps no partial entry). `O_DIRECT` is probed at the first open and first aligned read: a filesystem
+that refuses it (``EINVAL`` / ``EOPNOTSUPP`` / ``EPERM``) latches the buffered path, counted in the pool's stats
+(`sidecar ... O_DIRECT fallback`); the stats also report the sidecar's entries, bytes and MB/s, fallback packs and
+CRCs checked. The sidecar's file's pages are not mapped (no page cache growth from it); the fallback packs release the
+GGUF's pages as before. Bake and inspect it with:
 
     python -m models.moe_sidecar build -m Qwen4-...-00001-of-00002.gguf --slots 128 \
         --out sidecar.bin --manifest sidecar.json --experts-file prewarm.json [--threads 8]

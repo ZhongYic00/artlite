@@ -129,6 +129,13 @@ def arg_parser() -> argparse.ArgumentParser:
                    help="with an expert pool: append the decode routing ({layer, experts}) of every cut to FILE as JSONL (moe_order reads it)")
     p.add_argument("--moe-io-threads", type=int, metavar="N",
                    help="with an expert pool: worker pack threads (default 0: the machine's half, at most 12)")
+    p.add_argument("--moe-sidecar", metavar="MANIFEST",
+                   help="with an expert pool: a packed expert sidecar's JSON manifest (`models.moe_sidecar build`): "
+                   "the experts it holds are read from its binary (slot runs) instead of the model file; checked "
+                   "against the image and the model's files at load")
+    p.add_argument("--moe-direct", action="store_true",
+                   help="with --moe-sidecar: read the sidecar's entries with O_DIRECT (4096-byte aligned staging "
+                   "buffer; falls back to buffered pread and latches if the filesystem refuses it); default: off")
     return p
 
 
@@ -347,6 +354,10 @@ def main(argv: list[str] | None = None) -> None:
     args = arg_parser().parse_args(argv)
     if args.repetitions < 1:
         sys.exit("artlite-bench: --repetitions must be at least 1")
+    if args.moe_sidecar and not (args.moe_slots or args.moe_slot_plan):
+        sys.exit("artlite-bench: --moe-sidecar runs with an expert pool (--moe-slots or --moe-slot-plan)")
+    if args.moe_direct and not args.moe_sidecar:
+        sys.exit("artlite-bench: --moe-direct runs with --moe-sidecar")
     if stale := stale_install():
         sys.stderr.write(f"artlite-bench: warning: {stale}\n")
     tests = plan(args)
@@ -368,7 +379,8 @@ def main(argv: list[str] | None = None) -> None:
                                **({"moe_slots": args.moe_slots, "moe_prefetch": args.moe_prefetch,
                                    "moe_prewarm": args.moe_prewarm, "moe_slot_plan": args.moe_slot_plan,
                                    "moe_route_trace": args.moe_route_trace, "moe_io_threads": args.moe_io_threads,
-                                   "moe_willneed": args.moe_willneed}
+                                   "moe_willneed": args.moe_willneed, "moe_sidecar": args.moe_sidecar,
+                                   "moe_direct": args.moe_direct}
                                   if (args.moe_slots or args.moe_slot_plan) else {}))
             npu = model.load(capacity=capacity)
         except (OSError, ValueError, NotImplementedError) as e:

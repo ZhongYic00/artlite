@@ -148,6 +148,13 @@ def arg_parser() -> argparse.ArgumentParser:
                    help="with an expert pool: append the decode routing ({layer, experts}) of every cut to FILE as JSONL (moe_order reads it)")
     p.add_argument("--moe-io-threads", type=int, metavar="N",
                    help="with an expert pool: worker pack threads (default 0: the machine's half, at most 12)")
+    p.add_argument("--moe-sidecar", metavar="MANIFEST",
+                   help="with an expert pool: a packed expert sidecar's JSON manifest (`models.moe_sidecar build`): "
+                   "the experts it holds are read from its binary (slot runs) instead of the model file; checked "
+                   "against the image and the model's files at load")
+    p.add_argument("--moe-direct", action="store_true",
+                   help="with --moe-sidecar: read the sidecar's entries with O_DIRECT (4096-byte aligned staging "
+                   "buffer; falls back to buffered pread and latches if the filesystem refuses it); default: off")
     vis = p.add_argument_group("images in the prompt (Qwen3.5 / 3.6 / 3.8, MiniCPM-V 4.7, LFM3-VL)")
     vis.add_argument("--mmproj", type=model_path, help="the vision or speech encoder's GGUF file (mmproj-*.gguf), or a checkpoint directory (its vision tower)")
     vis.add_argument("--image", action="append", default=[],
@@ -457,7 +464,8 @@ def main(argv: list[str] | None = None) -> None:
                "image_min_tokens": args.image_min_tokens, "image_max_tokens": args.image_max_tokens,
                "moe_slots": args.moe_slots, "moe_prefetch": args.moe_prefetch, "moe_prewarm": args.moe_prewarm,
                "moe_slot_plan": args.moe_slot_plan, "moe_route_trace": args.moe_route_trace,
-               "moe_io_threads": args.moe_io_threads, "moe_willneed": args.moe_willneed, **spec_options(args)}
+               "moe_io_threads": args.moe_io_threads, "moe_willneed": args.moe_willneed,
+               "moe_sidecar": args.moe_sidecar, "moe_direct": args.moe_direct, **spec_options(args)}
     options = {k: v for k, v in options.items() if v is not None}  # (``open_model``'s)
     variables = {k: v for k, v in args.chat_template_kwargs.items() if k not in TEMPLATE_RESERVED} | \
         ({} if args.reasoning_effort == "default" else {"reasoning_effort": args.reasoning_effort})

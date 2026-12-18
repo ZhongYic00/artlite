@@ -53,6 +53,8 @@ largest test (`n_ctx` in the results). `backends` is `NPU` and `gpu_info` is the
 | `--moe-slot-plan FILE` | per-layer slots (JSON), as [artlite-cli](cli.md#text)'s |
 | `--moe-route-trace FILE` | with an expert pool: append the decode routing (`{layer, experts}`) of every cut to FILE as JSONL, for `moe_order` |
 | `--moe-io-threads N` | with an expert pool: worker pack threads (default 0: half the CPUs, at most 12) |
+| `--moe-sidecar MANIFEST` | with an expert pool: a packed expert sidecar's JSON manifest, as [artlite-cli](cli.md#text)'s |
+| `--moe-direct` | with `--moe-sidecar`: read its entries with O_DIRECT (falls back to buffered and latches), as [artlite-cli](cli.md#text)'s (default: buffered) |
 
 `-p`, `-n` and `-d` take llama-bench's value lists: comma-separated values or ranges `first-last`, `first-last+step`,
 `first-last*mult` (`-p 512-8192*2`). `-n 0` or `-p 0` leaves those tests out.

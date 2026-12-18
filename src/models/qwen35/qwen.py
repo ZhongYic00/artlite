@@ -169,7 +169,8 @@ class NpuQwen(OverlayModel):
                  sizes: tuple[int, ...] | None = None, weights: WeightBuffer | None = None, drafter: str | None = "",
                  dflash: str | None = None, readout: bool = False, sequences: int = 1,
                  pool: int | dict[int, int] = 0, prefetch: int = 0, prewarm: str | None = None,
-                 route_trace: str | None = None, io_threads: int = 0, willneed: bool = False):
+                 route_trace: str | None = None, io_threads: int = 0, willneed: bool = False,
+                 sidecar: str | None = None, direct: bool = False):
         """weights: the weight image's buffer, allocated ahead (``WeightBuffer``); readout: a readout model
         (``models.readouts.readout_model``): the prefill's precise variants and packed chunks (``QwenPrefill``'s
         ``precise``, ``pack``), no text generation (``generates``: its image holds no LM head); pool: an MoE model's
@@ -201,7 +202,7 @@ class NpuQwen(OverlayModel):
                                    sequences=sequences, taps=taps or (),
                                    slots=16 if sixteen else 8 if dflash and cfg.moe else None, prefetch=prefetch,
                                    prewarm=prewarm, route_trace=route_trace, io_threads=io_threads,
-                                   willneed=willneed)
+                                   willneed=willneed, sidecar=sidecar, direct=direct)
         self.cfg = self.overlay.cfg
         self.engram = Engram(gguf, cfg.engram) if cfg.engram is not None else None
         self.causal = self.cfg.causal
@@ -626,7 +627,8 @@ class Qwen(Model):
                  image_min_tokens: int | None = None, image_max_tokens: int | None = None, spec_type: str = "auto",
                  draft_model: str | None = None, readout: bool = False, moe_slots: int = 0, moe_prefetch: int = 0,
                  moe_prewarm: str | None = None, moe_slot_plan: str | None = None,
-                 moe_route_trace: str | None = None, moe_io_threads: int = 0, moe_willneed: bool = False):
+                 moe_route_trace: str | None = None, moe_io_threads: int = 0, moe_willneed: bool = False,
+                 moe_sidecar: str | None = None, moe_direct: bool = False):
         self.gguf = open_weights(path)
         self.cfg = QwenConfig.from_gguf(self.gguf)
         self.generates = not (readout or readout_model(self.gguf.meta, self.gguf.arch))
@@ -663,10 +665,16 @@ class Qwen(Model):
             raise ValueError("--moe-willneed runs with an expert pool (--moe-slots or --moe-slot-plan)")
         if moe_willneed and not moe_prefetch:
             raise ValueError("--moe-willneed runs with --moe-prefetch (the predicted experts)")
+        if moe_sidecar and not pooled:
+            raise ValueError("--moe-sidecar runs with an expert pool (--moe-slots or --moe-slot-plan)")
+        if moe_direct and not moe_sidecar:
+            raise ValueError("--moe-direct runs with --moe-sidecar (the sidecar's entries read with O_DIRECT)")
         self.moe_prefetch, self.moe_prewarm = moe_prefetch, moe_prewarm
         self.moe_route_trace = moe_route_trace
         self.moe_io_threads = moe_io_threads
         self.moe_willneed = moe_willneed
+        self.moe_sidecar = moe_sidecar
+        self.moe_direct = moe_direct
         if moe_slots and not 0 < moe_slots < self.cfg.n_experts:
             raise ValueError(f"{path}: --moe-slots of 1 .. {self.cfg.n_experts - 1} (its MoE layers' experts)"
                              if self.cfg.n_experts else f"{path}: --moe-slots is an MoE model's (no experts)")
@@ -780,7 +788,8 @@ class Qwen(Model):
             self._npu = NpuQwen(self.gguf, capacity=capacity, prefill=prefill, weights=self.weights, drafter=self.mtp,
                                 dflash=self.dflash, readout=not self.generates, prefetch=self.moe_prefetch,
                                 prewarm=self.moe_prewarm, route_trace=self.moe_route_trace,
-                                io_threads=self.moe_io_threads, willneed=self.moe_willneed)
+                                io_threads=self.moe_io_threads, willneed=self.moe_willneed,
+                                sidecar=self.moe_sidecar, direct=self.moe_direct)
             return self._npu
         if self.weights.image.pool:
             raise ValueError("--moe-slots runs one sequence (artlite-server -np 1)")

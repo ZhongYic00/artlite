@@ -15,8 +15,10 @@ checked). Other experts stay on the original pack-from-GGUF path. The manifest t
 ``run_bytes`` bytes; the gaps between entries are zero padding, not covered). A per-layer entry_bytes override is
 for tests only (the default is the layer's ``run_bytes``, a whole slot run).
 
-No runtime reads this yet: this module only builds the sidecar and inspects/verifies it (no NPU, no
-``ExpertPool`` changes).::
+The runtime reads it: ``artlite.moe.sidecar`` (the format's single definition, which this module imports: ``MAGIC``,
+``VERSION``, ``ALIGN``, the layout, ``load_manifest``, ``check_model_files``, ``manifest_digest``) validates a manifest
+against the pooled image and the model's shards, and ``ExpertPool`` (``--moe-sidecar`` [``--moe-direct``]) fills its
+slots from it. This module builds, inspects and verifies it offline::
 
     python -m models.moe_sidecar build -m Qwen4-...-00001-of-00002.gguf --slots 128 --out sidecar.bin \
         --manifest sidecar.json [--experts-file prewarm.json] [--n-experts 256] [--threads 8] [--force]
@@ -32,7 +34,6 @@ import os
 import sys
 import zlib
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -41,130 +42,22 @@ from artlite.decode.image import _pack_tiles
 from artlite.gguf_model import GGUFFile
 from artlite.moe.pool import PACK_ROWS
 
-MAGIC = "ALMOESIDECAR"
-VERSION = 1
-ALIGN = 4096  # (every expert entry's offset, and its record's alignment in the manifest)
-
-
-def _align_up(n: int, a: int = ALIGN) -> int:
-    return -(-n // a) * a
-
-
-def _load_json(path: str) -> Any:
-    with open(path, encoding="utf-8") as f:
-        return json.load(f)
-
-
-def _parse_int_map(obj: Any, what: str) -> dict[int, int]:
-    if not isinstance(obj, dict):
-        raise TypeError(f"{what}: a JSON object is expected")
-    out: dict[int, int] = {}
-    for k, v in obj.items():
-        try:
-            out[int(k)] = int(v)
-        except (TypeError, ValueError):
-            raise ValueError(f"{what}: {k!r}: {v!r} is not an integer map entry") from None
-    return out
-
-
-def _parse_expert_lists(obj: Any, what: str) -> dict[int, list[int]]:
-    if not isinstance(obj, dict):
-        raise TypeError(f"{what}: a JSON object {{layer: [expert ids]}} is expected")
-    out: dict[int, list[int]] = {}
-    for k, v in obj.items():
-        if not isinstance(v, list):
-            raise TypeError(f"{what}: layer {k!r}: a list of expert ids is expected")
-        out[int(k)] = [int(e) for e in v]
-    return out
-
-
-@dataclass(frozen=True)
-class SlotLayout:
-    """The slot layout of a pooled image (per layer): slots, the slot run's bytes, slab offsets and strides."""
-
-    layers: list[int]
-    slots: dict[int, int]
-    run_bytes: dict[int, int]
-    slab_offsets: dict[int, list[int]]
-    slab_names: dict[int, list[str]]
-    slab_strides: dict[int, list[int]]
-    slab_bytes: dict[int, list[int]]
-
-    def layer_dict(self, L: int) -> dict[str, Any]:
-        return {"slots": self.slots[L], "run_bytes": self.run_bytes[L], "slabs": [
-            {"name": n, "offset": o, "stride": s, "bytes": b}
-            for n, o, s, b in zip(self.slab_names[L], self.slab_offsets[L], self.slab_strides[L],
-                                  self.slab_bytes[L], strict=True)]}
-
-
-def layout_of_image(image: Any) -> SlotLayout:
-    """The per-layer slot layout of a ``TileImage``/``QwenImage``-like object (``slabs`` with ``layer``, ``cols``,
-    ``offset``, ``col_stride``, ``col_bytes``, ``name``; ``pool_of(L)`` or ``pool``)."""
-    layers: list[int] = []
-    for r in image.slabs:
-        if r.layer not in layers:
-            layers.append(r.layer)
-    names: dict[int, list[str]] = {}
-    offsets: dict[int, list[int]] = {}
-    strides: dict[int, list[int]] = {}
-    nbytes: dict[int, list[int]] = {}
-    slots: dict[int, int] = {}
-    run_bytes: dict[int, int] = {}
-    for L in layers:
-        rs = [r for r in image.slabs if r.layer == L]
-        names[L] = [getattr(r, "name", f"slab{i}") for i, r in enumerate(rs)]
-        offsets[L] = [int(r.offset) for r in rs]
-        strides[L] = [int(r.col_stride) for r in rs]
-        nbytes[L] = [int(r.col_bytes) for r in rs]
-        slots[L] = int(image.pool_of(L) if hasattr(image, "pool_of") else image.pool)
-        assert all(r.cols == rs[0].cols for r in rs), f"layer {L}: slab regions disagree on cols"
-        # A slot's run: slot s is at region.col_stride's first slab offset + 2 s col_stride; half = sum of the
-        # layer's slab regions' col_bytes (all slabs share the same col_stride = half).
-        half = sum(int(r.col_bytes) for r in rs)
-        assert all(int(r.col_stride) == half for r in rs), (L, [int(r.col_stride) for r in rs], half)
-        run_bytes[L] = 2 * half
-    return SlotLayout(layers=layers, slots=slots, run_bytes=run_bytes, slab_offsets=offsets, slab_names=names,
-                      slab_strides=strides, slab_bytes=nbytes)
-
-
-def model_files(gguf: GGUFFile, extra: list[str] | None = None) -> list[dict[str, Any]]:
-    """The model's files as the manifest records them: path, name, size, inode, mtime (ns), and split count. The
-    list is the GGUF's shards (``GGUFFile.shards``: the split files llama.cpp's gguf-split wrote), in order; any
-    ``extra`` paths given with ``-d`` are appended (unchecked beyond their stat)."""
-    paths = [p for p, _ in gguf.shards] + list(extra or [])
-    out: list[dict[str, Any]] = []
-    for p in paths:
-        st = os.stat(p)
-        out.append({"path": p, "name": os.path.basename(p), "size": int(st.st_size), "inode": int(st.st_ino),
-                    "mtime_ns": int(st.st_mtime_ns)})
-    return out
-
-
-def check_model_files(gguf: GGUFFile, files: list[dict[str, Any]]) -> None:
-    """Raise ``ValueError`` unless the GGUF's shards match the manifest's file records: the same names (in order),
-    sizes, mtimes (ns) and inodes; a moved or copied model file is refused too (rebuild the manifest or pass the
-    original path)."""
-    shards = [os.path.basename(p) for p, _ in gguf.shards]
-    names = [f["name"] for f in files[:len(shards)]]
-    if shards != names:
-        raise ValueError(f"model files {shards} do not match the manifest's {names}")
-    for p, f in zip((p for p, _ in gguf.shards), files[:len(shards)], strict=True):
-        st = os.stat(p)
-        if int(st.st_size) != f["size"]:
-            raise ValueError(f"{p}: size {st.st_size} != manifest {f['size']}")
-        if "mtime_ns" in f and int(st.st_mtime_ns) != f["mtime_ns"]:
-            raise ValueError(f"{p}: mtime_ns {st.st_mtime_ns} != manifest {f['mtime_ns']} (model file changed?)")
-        if "inode" in f and int(st.st_ino) != f["inode"]:
-            raise ValueError(f"{p}: inode {st.st_ino} != manifest {f['inode']} (model file replaced?)")
-
-
-def _entries_payload(entries: list[dict[str, Any]]) -> bytes:
-    return json.dumps(entries, sort_keys=True, separators=(",", ":")).encode()
-
-
-def manifest_digest(manifest: dict[str, Any]) -> str:
-    """A digest of the manifest's entries (the list as written), for a quick consistency check."""
-    return f"{zlib.crc32(_entries_payload(manifest['entries'])) & 0xffffffff:08x}"
+# (the format's single definition: ``artlite.moe.sidecar``, which also holds the runtime's validation and read path)
+from artlite.moe.sidecar import (
+    ALIGN,
+    MAGIC,
+    VERSION,
+    SlotLayout,
+    _align_up,
+    _load_json,
+    _parse_expert_lists,
+    _parse_int_map,
+    check_model_files,
+    layout_of_image,
+    load_manifest,
+    manifest_digest,
+    model_files,
+)
 
 
 def _pack_expert(image: Any, blocks: list[Any], L: int, e: int, nbytes: int, threads: int = 0) -> np.ndarray:
@@ -338,66 +231,6 @@ def build(
                           split_count=int(gguf.meta.get("split.count", 1)))
 
 
-def load_manifest(path: str) -> dict[str, Any]:
-    """Read and validate a manifest's structure (not its sidecar's bytes)."""
-    m = _load_json(path)
-    if not isinstance(m, dict):
-        raise TypeError(f"{path}: not a JSON object")
-    if m.get("magic") != MAGIC:
-        raise ValueError(f"{path}: magic {m.get('magic')!r} != {MAGIC!r}")
-    if int(m.get("version", -1)) != VERSION:
-        raise ValueError(f"{path}: version {m.get('version')!r} != {VERSION}")
-    if int(m.get("align", 0)) != ALIGN:
-        raise ValueError(f"{path}: align {m.get('align')!r} != {ALIGN}")
-    if not isinstance(m.get("model"), dict) or not isinstance(m["model"].get("files"), list) \
-            or not isinstance(m.get("layout"), dict):
-        raise TypeError(f"{path}: model files or layout missing")
-    for f in m["model"]["files"]:
-        if not isinstance(f, dict) or not {"name", "size"} <= set(f):
-            raise TypeError(f"{path}: model file record {f!r} incomplete")
-    run_bytes = m["layout"].get("run_bytes")
-    if not isinstance(run_bytes, dict):
-        raise TypeError(f"{path}: layout.run_bytes missing")
-    entries = m.get("entries")
-    if not isinstance(entries, list):
-        raise TypeError(f"{path}: no entries list")
-    seen: set[tuple[int, int]] = set()
-    seen_layers: dict[int, int] = {}
-    for i, en in enumerate(entries):
-        try:
-            L, e, off, n, crc = int(en["layer"]), int(en["expert"]), int(en["offset"]), int(en["nbytes"]), int(
-                en["crc32"])
-        except (KeyError, TypeError, ValueError) as ex:
-            raise ValueError(f"{path}: entry {i}: {ex}") from None
-        if off % ALIGN:
-            raise ValueError(f"{path}: entry {i} ({L}:{e}): offset {off} not {ALIGN}-aligned")
-        if not 0 < n <= (1 << 30):
-            raise ValueError(f"{path}: entry {i} ({L}:{e}): nbytes {n} out of range")
-        if not 0 <= crc <= 0xffffffff:
-            raise ValueError(f"{path}: entry {i} ({L}:{e}): crc32 {crc} out of range")
-        if str(L) not in run_bytes or int(run_bytes[str(L)]) != n:
-            raise ValueError(f"{path}: entry {i} ({L}:{e}): nbytes {n} != the layer's run_bytes")
-        key = (L, e)
-        if key in seen:
-            raise ValueError(f"{path}: duplicate entry {L}:{e}")
-        seen.add(key)
-        seen_layers[L] = seen_layers.get(L, 0) + 1
-    if m.get("layers") is not None and any(L not in [int(x) for x in m["layers"]] for L in seen_layers):
-        # (the MoE layers laid out; a layer with no hot experts may have no entry)
-        raise ValueError(f"{path}: entries in layers {sorted(seen_layers)} not in the image's {m['layers']}")
-    if m["layout"].get("slot_plan") is not None:
-        for L, c in m["layout"]["slot_plan"].items():
-            if L in {str(x) for x in seen_layers} and seen_layers[int(L)] > int(c):
-                raise ValueError(f"{path}: layer {L}: more entries than slots {c}")
-    if m["layout"].get("slots") and any(n > int(m["layout"]["slots"]) for n in seen_layers.values()):
-        raise ValueError(f"{path}: more entries in a layer than slots {m['layout']['slots']}")
-    if int(m.get("count", len(entries))) != len(entries):
-        raise ValueError(f"{path}: count {m.get('count')} != {len(entries)} entries")
-    if "digest" in m and m["digest"] != manifest_digest(m):
-        raise ValueError(f"{path}: digest mismatch (entries edited?)")
-    return m
-
-
 def _spot_pairs(m: dict[str, Any], n: int, seed: int = 0) -> list[tuple[int, int]]:
     rng = np.random.default_rng(seed)
     entries = m["entries"]
@@ -436,11 +269,9 @@ def verify(
     entry of each layer). With ``check_model`` (and the model path, or the manifest's ``model.path`` when it exists)
     also check the model files' names/sizes/inodes/mtimes against the manifest. Returns a report dict; raises
     ``ValueError`` on a mismatch. Without ``full``/``spot``/``experts``: the first entry of every layer."""
-    m = load_manifest(manifest_path)
-    path = sidecar or m.get("sidecar")
-    if path is None:
-        raise ValueError(f"{manifest_path}: no 'sidecar' field; give --sidecar")
-    if not os.path.exists(path) and not os.path.isabs(path):
+    m = load_manifest(manifest_path, sidecar=sidecar)
+    path = sidecar or m["sidecar"]
+    if not os.path.isabs(path):
         cand = os.path.join(os.path.dirname(os.path.abspath(manifest_path)), path)
         if os.path.exists(cand):
             path = cand

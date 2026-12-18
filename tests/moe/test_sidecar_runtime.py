@@ -1,0 +1,377 @@
+"""The sidecar's runtime read path (``artlite.moe.sidecar`` and ``ExpertPool.pack`` with a sidecar): a small 4096-aligned
+sidecar written with the builder over a fake slot layout, the manifest checked against the image and the model's
+files, entries served from the sidecar (their bytes equal the original ``place`` + ``_pack_tiles`` path's), the
+experts it does not hold fall back to the packer, CRC32 / short reads / missing files raise, and an O_DIRECT failure
+(open or the first aligned read) latches the buffered path (the tests never require O_DIRECT to succeed: tmpfs may
+refuse it)."""
+
+from __future__ import annotations
+
+import json
+import os
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from artlite.moe import pool as P
+from artlite.moe import sidecar as RS
+from models import moe_sidecar as S
+from tests.moe.test_sidecar import fake_pack_tiles
+
+SLAB = 16  # (a half's bytes per expert: a layer's run is 2 * 2 * SLAB = 64 bytes)
+RUN = 4 * SLAB
+
+
+class FakeImage:
+    """A tiny ``TileImage``-like slot layout: three layers (0: 4 slots, 1 and 2: 2), each a slab region of two halves
+    (exp_gu, exp_down) of ``SLAB`` bytes, a half's stride 2 * SLAB, an expert's run 2 * 2 * SLAB = 64 bytes;
+    ``expert_blocks(L)`` one block a slab region; ``place`` gives ``(relative offset, col_bytes, col_stride, e, at,
+    layer)`` tuples for the fake packer (``fake_pack_tiles``: each expert's halves filled with its pattern)."""
+
+    def __init__(self, E: int = 8, slots: dict[int, int] | None = None):
+        self.E = E
+        self.slots = slots or {0: 4, 1: 2, 2: 2}
+        self.slabs = []
+        off = 4096
+        for L, c in self.slots.items():
+            base = off
+            for i, name in enumerate(("exp_gu", "exp_down")):
+                self.slabs.append(SimpleNamespace(layer=L, name=name, cols=2 * E, col_bytes=SLAB,
+                                                  col_stride=2 * SLAB, offset=base + i * SLAB,
+                                                  blocks=[SimpleNamespace(tensors=(f"blk.{L}.slab{i}",))]))
+            off += 2 * c * 2 * SLAB
+        self.pool = self.slots[0]
+        self.nbytes = off
+
+    def pool_of(self, L: int) -> int:
+        return self.slots[L]
+
+    def expert_blocks(self, L: int) -> list[tuple]:
+        return [(r, L) for r in self.slabs if r.layer == L]
+
+    def place(self, blocks: list[tuple], experts: list[tuple[int, int]]) -> list[tuple]:
+        base = blocks[0][0].offset
+        return [(int(r.offset - base), int(r.col_bytes), int(r.col_stride), e, at, L)
+                for r, L in blocks for e, at in experts]
+
+
+def _pattern(L: int, e: int) -> int:
+    return (L * 31 + e * 7 + 13) & 0xFF
+
+
+def _want(L: int, e: int) -> np.ndarray:
+    return np.full(RUN, _pattern(L, e), np.uint8)
+
+
+class FakeGGUF(SimpleNamespace):
+    """The GGUF bits the sidecar checks: shards and the expert count."""
+
+    def __init__(self, paths: list[str], E: int = 8):
+        super().__init__(shards=[(p, None) for p in paths],
+                         meta={"general.architecture": "fake", "fake.expert_count": E})
+        self.released: list[str] = []
+
+    def release(self, name: str | None = None) -> None:
+        self.released.append(name if name is not None else "*")
+
+
+def _model(tmp_path: object, name: str = "m.gguf") -> FakeGGUF:
+    p = os.path.join(str(tmp_path), name)
+    if not os.path.exists(p):
+        with open(p, "wb") as f:
+            f.write(b"GGUF-x" * 8)
+    return FakeGGUF([p])
+
+
+def _write(tmp_path: object, plans: dict[int, list[int]], gguf: FakeGGUF | None = None,
+           name: str = "s") -> tuple:
+    g = gguf or _model(tmp_path)
+    lay = S.layout_of_image(FakeImage())
+    out = os.path.join(str(tmp_path), name + ".bin")
+    man = os.path.join(str(tmp_path), name + ".json")
+    m = S._write_sidecar(FakeImage(), lay, plans, out=out, manifest=man, files=S.model_files(g), n_experts=8,
+                         slots=4, slot_plan=None)
+    return out, man, m, g
+
+
+class Pool(P.ExpertPool):
+    """A pool over the fake image with the real ``pack`` on a buffer whose slot runs are NOT 4096-aligned (the bytes
+    before the run are 0xAB, so a stray write is visible)."""
+
+    def __init__(self, image: FakeImage, gguf: FakeGGUF, **kw: object):
+        super().__init__(image, gguf, np.full(image.nbytes, 0xAB, np.uint8), 0, **kw)
+
+
+@pytest.fixture(autouse=True)
+def _fake_packer(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(S, "_pack_tiles", fake_pack_tiles)
+    monkeypatch.setattr(P, "_pack_tiles", fake_pack_tiles)
+
+
+def test_layout_check() -> None:
+    """``check_layout``: the manifest's layout must equal the image's (layers, slots, run_bytes, slab regions, expert
+    count); another slot plan, run_bytes, slab offset, layer set or expert count is refused."""
+    lay = S.layout_of_image(FakeImage())
+    m = {"layout": {"kind": "pool-slots", "slots": 4, "slot_plan": None,
+                    "run_bytes": {str(L): n for L, n in lay.run_bytes.items()},
+                    "layers": {str(L): lay.layer_dict(L) for L in lay.layers}},
+         "layers": lay.layers, "n_experts": 8, "entries": [{"layer": 0, "expert": 1}]}
+    RS.check_layout(m, FakeImage())
+    for edit, err in ((lambda d: d["layout"]["layers"]["0"].update(slots=3), "slots"),
+                      (lambda d: d["layout"]["layers"]["0"]["slabs"][0].update(offset=12345), "offset"),
+                      (lambda d: d["layout"]["run_bytes"].update({"1": 128}), "run_bytes"),
+                      (lambda d: d.update(n_experts=16), "n_experts"),
+                      (lambda d: d["layout"]["layers"].pop("2"), "layers")):
+        bad = json.loads(json.dumps(m))
+        edit(bad)
+        with pytest.raises(ValueError, match=err):
+            RS.check_layout(bad, FakeImage())
+
+
+def test_load_sidecar_checks_model_and_file(tmp_path: object) -> None:
+    """``load_sidecar``: the manifest against the image and the GGUF (file name, size, mtime; shard list); a sidecar
+    missing or truncated is refused at load."""
+    out, man, m, g = _write(tmp_path, {0: [3, 1], 2: [5]})
+    sc = RS.load_sidecar(man, image=FakeImage(), gguf=g)
+    assert len(sc) == 3 and sc.entries[(0, 3)] == RS.Entry(0, 3, 0, RUN, m["entries"][0]["crc32"])
+    assert sc.run_bytes == {0: RUN, 1: RUN, 2: RUN}
+    other_layout = FakeImage(slots={0: 3, 1: 2, 2: 2})
+    with pytest.raises(ValueError, match="slots"):
+        RS.load_sidecar(man, image=other_layout)
+    other = FakeGGUF([os.path.join(str(tmp_path), "n.gguf")])
+    with pytest.raises(ValueError, match="model files"):
+        RS.load_sidecar(man, image=FakeImage(), gguf=other)
+    with open(g.shards[0][0], "ab") as f:
+        f.write(b"z")
+    with pytest.raises(ValueError, match="size"):
+        RS.load_sidecar(man, image=FakeImage(), gguf=g)
+    with open(out, "r+b") as f:
+        f.truncate(4096 + 10)  # (the last entry, at 4096, no longer fits)
+    with pytest.raises(ValueError, match="runs past"):
+        RS.load_sidecar(man, image=FakeImage(), gguf=FakeGGUF(g.shards[0][0:1]) if False else None)
+    os.unlink(out)
+    with pytest.raises(FileNotFoundError, match="does not exist"):
+        RS.load_sidecar(man, image=FakeImage())
+
+
+@pytest.mark.parametrize("direct", [False, True])
+def test_pack_from_sidecar_and_fallback(tmp_path: object, monkeypatch: pytest.MonkeyPatch, direct: bool) -> None:
+    """A pack of sidecar entries and a non-sidecar expert of layer 0: the sidecar's slots equal the original ``place``
+    + ``_pack_tiles`` bytes (and touch nothing around), the non-sidecar expert goes through the packer and releases
+    the GGUF's pages; the counters split hits and fallbacks; layer 1 (no entries) falls back entirely; layer 2's entry
+    comes from the sidecar. With ``direct`` the reader either reads O_DIRECT into its aligned staging buffer or
+    latches the buffered path once (tmpfs may refuse: no test requires O_DIRECT)."""
+    _out, man, _, g = _write(tmp_path, {0: [3, 1], 2: [5]})
+    image = FakeImage()
+    pool = Pool(image, g, sidecar=man, direct=direct)
+    calls: list[tuple[int, ...]] = []
+    orig = P._pack_tiles
+
+    def rec(o: np.ndarray, blocks: list[tuple], **kw: object) -> None:
+        calls.extend(b[3] for b in blocks)
+        orig(o, blocks, **kw)
+
+    monkeypatch.setattr(P, "_pack_tiles", rec)
+    places = [(3, 0), (2, 64), (1, 128)]
+    pool.pack(0, places, release=True)
+    for e, at in places:
+        assert np.array_equal(pool.out[at:at + RUN], _want(0, e)), (e, at)
+        assert pool.out[at:at + RUN].any()
+    assert (pool.out[192:256] == 0xAB).all()  # (past the three runs: untouched)
+    assert set(calls) == {2}  # (only the non-sidecar expert went through the packer)
+    assert (pool.sidecar_hits, pool.sidecar_fallback) == (2, 1)
+    assert set(g.released) == {"blk.0.slab0", "blk.0.slab1"}  # (the fallback's release; nothing from the sidecar)
+    r = pool.sidecar_reader
+    assert r.hits == 2 and r.bytes == 2 * RUN and r.crc_checked == 2 and pool.sidecar_s > 0
+    if direct and r.direct and r.dio_fallbacks == 0:
+        assert r.dio_reads == 2 and r.dio_bytes == 2 * RUN and r.buffered_reads == 0
+    else:
+        assert r.dio_fallbacks <= 1 and r.buffered_reads >= 1
+        if direct:
+            assert r.dio_fallbacks == 1 and r.direct_reason
+    # (a layer with no sidecar entries: the original path entirely, release still happens)
+    g.released.clear()
+    calls.clear()
+    pool.pack(1, [(4, 0), (6, 64)], release=True)
+    assert set(calls) == {4, 6} and set(g.released) == {"blk.1.slab0", "blk.1.slab1"}
+    assert (pool.sidecar_hits, pool.sidecar_fallback) == (2, 3)
+    assert np.array_equal(pool.out[0:RUN], _want(1, 4))
+    # (another layer's sidecar entry: from the sidecar; nothing to release)
+    g.released.clear()
+    calls.clear()
+    pool.pack(2, [(5, 128)], release=False)
+    assert np.array_equal(pool.out[128:128 + RUN], _want(2, 5))
+    assert g.released == [] and calls == [] and pool.sidecar_reader.hits == 3
+    s = pool.stats()
+    assert "sidecar 3 of 6 packs" in s and "CRC checked" in s and "fallback 3 packs" in s
+    if direct:
+        assert ("O_DIRECT" in s) and ("fallback to buffered" in s or "O_DIRECT 3 reads" in s)
+
+
+def test_crc_and_short_read_raise(tmp_path: object) -> None:
+    """A corrupt entry (a flipped byte) fails its CRC32 the first time it is read and the slot is not written (it keeps
+    its old bytes); another entry still reads; a CRC once checked is not recomputed; a sidecar that shrinks after
+    loading is a short read (SidecarError) and the slot keeps its old bytes."""
+    out, man, _, g = _write(tmp_path, {0: [3, 1]})
+    pool = Pool(FakeImage(), g, sidecar=man)
+    r = pool.sidecar_reader
+    with open(out, "r+b") as f:
+        f.seek(4096 + 7)
+        b = f.read(1)
+        f.seek(4096 + 7)
+        f.write(bytes([b[0] ^ 0xFF]))
+    pool.out[:RUN] = 0x5A
+    with pytest.raises(RS.SidecarError, match="CRC32"):
+        pool.pack(0, [(1, 0)])  # (expert 1: the second entry, at offset 4096)
+    assert (pool.out[:RUN] == 0x5A).all()  # (nothing written on a CRC failure)
+    pool.pack(0, [(3, 0)])  # (expert 3: the intact entry)
+    assert np.array_equal(pool.out[0:RUN], _want(0, 3))
+    pool.pack(0, [(3, 64)])
+    assert r.crc_checked == 1 and r.hits == 2  # (the CRC of an entry is checked once)
+    os.truncate(out, 4096 + 10)
+    pool.out[128:128 + RUN] = 0x33
+    with pytest.raises(RS.SidecarError, match="short read"):
+        pool.pack(0, [(1, 128)])  # (expert 1: a fresh entry, not the checked expert 3)
+    assert (pool.out[128:128 + RUN] == 0x33).all()
+
+
+def test_dio_open_failure_latches(tmp_path: object, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An O_DIRECT open refused by the filesystem (EINVAL, as tmpfs does) latches the buffered path: the entries are
+    read buffered, the fallback is counted once, and later reads stay buffered (no more O_DIRECT opens)."""
+    if not getattr(os, "O_DIRECT", 0):
+        pytest.skip("no O_DIRECT on this platform")
+    _out, man, _, g = _write(tmp_path, {0: [3, 1]})
+    real = os.open
+    tries: list[int] = []
+
+    def no_direct(path: object, flags: int, *a: object, **kw: object) -> int:
+        if flags & os.O_DIRECT:
+            tries.append(flags)
+            raise OSError(22, os.strerror(22))
+        return real(path, flags, *a, **kw)
+
+    monkeypatch.setattr(os, "open", no_direct)
+    pool = Pool(FakeImage(), g, sidecar=man, direct=True)
+    pool.pack(0, [(3, 0), (1, 64)])
+    r = pool.sidecar_reader
+    assert r.want_direct and not r.direct and r.dio_fallbacks == 1 and "open O_DIRECT" in (r.direct_reason or "")
+    assert r.dio_reads == 0 and r.buffered_reads == 2 and r.bytes == 2 * RUN and r.crc_checked == 2
+    assert np.array_equal(pool.out[0:RUN], _want(0, 3)) and np.array_equal(pool.out[64:64 + RUN], _want(0, 1))
+    pool.pack(0, [(3, 128)])
+    assert len(tries) == 1  # (latched: no second O_DIRECT open)
+    assert r.dio_fallbacks == 1 and r.buffered_reads == 3
+    assert "O_DIRECT fallback to buffered" in pool.stats()
+
+
+def test_dio_read_failure_latches(tmp_path: object, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An O_DIRECT descriptor opened but the first aligned read refused (EINVAL: a filesystem that takes O_DIRECT at
+    open only) latches the buffered path and reads the entry buffered; the direct read is tried once."""
+    if not getattr(os, "O_DIRECT", 0):
+        pytest.skip("no O_DIRECT on this platform")
+    _out, man, _, g = _write(tmp_path, {0: [3, 1]})
+    real_preadv = os.preadv
+    dfd: list[int] = []
+    real_open = os.open
+
+    def track(path: object, flags: int, *a: object, **kw: object) -> int:
+        fd = real_open(path, flags, *a, **kw)
+        if isinstance(path, str) and path.endswith(".bin") and flags & os.O_DIRECT:
+            dfd.append(fd)
+        return fd
+
+    def bad_preadv(fd: int, bufs: list, off: int) -> int:
+        if fd in dfd:
+            raise OSError(22, os.strerror(22))
+        return real_preadv(fd, bufs, off)
+
+    monkeypatch.setattr(os, "open", track)
+    pool = Pool(FakeImage(), g, sidecar=man, direct=True)
+    if not pool.sidecar_reader.direct:
+        pytest.skip("O_DIRECT refused at open here")
+    monkeypatch.setattr(os, "preadv", bad_preadv)
+    pool.pack(0, [(3, 0), (1, 64)])
+    r = pool.sidecar_reader
+    assert not r.direct and r.dio_fallbacks == 1 and "pread O_DIRECT" in (r.direct_reason or "")
+    assert r.dio_reads == 0 and r.buffered_reads == 2 and r.bytes == 2 * RUN and r.crc_checked == 2
+    assert np.array_equal(pool.out[0:RUN], _want(0, 3)) and np.array_equal(pool.out[64:64 + RUN], _want(0, 1))
+    pool.pack(0, [(3, 128)])
+    assert r.dio_fallbacks == 1 and r.buffered_reads == 3
+    assert "O_DIRECT fallback to buffered" in pool.stats()
+
+
+def test_direct_ok_staging_alignment(tmp_path: object, monkeypatch: pytest.MonkeyPatch) -> None:
+    """When the filesystem takes O_DIRECT (otherwise skip): the staging buffer is 4096-aligned and at least
+    ``align_up(nbytes)`` bytes, the entry is read through the O_DIRECT descriptor, and the slot run (whose address is
+    not aligned: see ``Pool``) gets the entry's bytes."""
+    if not getattr(os, "O_DIRECT", 0):
+        pytest.skip("no O_DIRECT on this platform")
+    out, man, _m, g = _write(tmp_path, {0: [3]})
+    try:
+        fd = os.open(out, os.O_RDONLY | os.O_DIRECT)
+        os.close(fd)
+    except OSError:
+        pytest.skip("O_DIRECT not supported here")
+    pool = Pool(FakeImage(), g, sidecar=man, direct=True)
+    r = pool.sidecar_reader
+    pool.pack(0, [(3, 17)])  # (at 17: an unaligned slot run)
+    if not r.direct:
+        pytest.skip(f"O_DIRECT latched: {r.direct_reason}")
+    assert r.dio_reads == 1 and r.dio_bytes == RUN and r.buffered_reads == 0
+    buf = r._buf
+    assert buf is not None and buf.ctypes.data % RS.ALIGN == 0 and buf.size >= RUN
+    assert pool.out.ctypes.data % RS.ALIGN != 0
+    assert np.array_equal(pool.out[17:17 + RUN], _want(0, 3))
+    assert (pool.out[17 + RUN:17 + 2 * RUN] == 0xAB).all()
+
+
+def test_pool_sidecar_argument_errors(tmp_path: object) -> None:
+    """``ExpertPool(sidecar=...)`` takes a manifest path or a loaded ``Sidecar``; ``direct`` without a sidecar is
+    inert; a missing manifest is FileNotFoundError, a manifest whose entries were edited by hand is a ValueError; a
+    ``Sidecar`` loaded for another image is refused."""
+    _out, man, _, g = _write(tmp_path, {0: [3]})
+    pool = Pool(FakeImage(), g, direct=True)
+    assert pool.sidecar_reader is None and pool.direct is False
+    with pytest.raises(FileNotFoundError):
+        Pool(FakeImage(), g, sidecar=os.path.join(str(tmp_path), "nope.json"))
+    bad = os.path.join(str(tmp_path), "bad.json")
+    with open(man, encoding="utf-8") as f:
+        doc = json.load(f)
+    doc["entries"][0]["expert"] = 4
+    with open(bad, "w", encoding="utf-8") as f:
+        json.dump(doc, f)
+    with pytest.raises(ValueError, match="digest"):
+        Pool(FakeImage(), g, sidecar=bad)
+    pool = Pool(FakeImage(), g, sidecar=RS.load_sidecar(man, image=FakeImage(), gguf=g))
+    pool.pack(0, [(3, 0)])
+    assert np.array_equal(pool.out[0:RUN], _want(0, 3))
+    with pytest.raises(ValueError, match="slots"):
+        RS.load_sidecar(man, image=FakeImage(slots={0: 8, 1: 2, 2: 2}))
+    sc = RS.load_sidecar(man, image=FakeImage())
+    with pytest.raises(ValueError, match="slots"):
+        Pool(FakeImage(slots={0: 8, 1: 2, 2: 2}), g, sidecar=sc)  # (a loaded Sidecar is checked against the pool's image)
+
+
+def test_format_single_definition() -> None:
+    """The format is defined once in ``artlite.moe.sidecar``; ``models.moe_sidecar`` re-exports it (the builder and
+    the runtime agree on MAGIC, VERSION, ALIGN and the layout)."""
+    assert (S.MAGIC, S.VERSION, S.ALIGN) == (RS.MAGIC, RS.VERSION, RS.ALIGN)
+    assert S.SlotLayout is RS.SlotLayout and S.layout_of_image is RS.layout_of_image
+    assert S.load_manifest is RS.load_manifest and S.check_model_files is RS.check_model_files
+    assert S.manifest_digest is RS.manifest_digest and S.model_files is RS.model_files
+    assert S._pack_expert is not None and S.build is not None
+
+
+def test_cli_args() -> None:
+    """The parsers accept --moe-sidecar MANIFEST and --moe-direct (a flag, default off) in cli, bench and server."""
+    from models import bench, cli
+    from models.server import cli_options
+
+    a = cli.arg_parser().parse_args(["-m", "x.gguf"])
+    assert a.moe_sidecar is None and a.moe_direct is False
+    a = cli.arg_parser().parse_args(["-m", "x.gguf", "--moe-sidecar", "m.json", "--moe-direct"])
+    assert a.moe_sidecar == "m.json" and a.moe_direct is True
+    a = bench.arg_parser().parse_args(["-m", "x.gguf", "--moe-sidecar", "m.json", "--moe-direct"])
+    assert a.moe_sidecar == "m.json" and a.moe_direct is True
+    a = cli_options.arg_parser(env=False).parse_args(["--moe-sidecar", "m.json", "--moe-direct"])
+    assert a.moe_sidecar == "m.json" and a.moe_direct is True
