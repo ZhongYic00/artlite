@@ -361,3 +361,33 @@ def test_per_layer_slots() -> None:
     m = _native.moe_pool_serve(np.array([1, 2], np.int64), pool.slot[3], pool.expert[3], pool.last[3],
                                pool.clock, miss)
     assert m == 2 and sorted(pool.expert[3].tolist()) == [1, 2]
+
+
+def test_trace_file(tmp_path: object) -> None:
+    """A cut appends the layer's served experts to the route trace; ``moe_order.read_trace`` reads it back."""
+    from models.moe_order import layer_plan, read_trace
+    E, C = 8, 8
+    pool = Recorded(C=C, E=E, layers=(0, 3))
+    pitch = 320
+    cp = {0: 1024, 3: 1024 + 2 * COLS * pitch}
+    dev = SimpleNamespace(act=np.zeros(4 * COLS * pitch + 1024, np.uint8))
+    dev.view = lambda name: dev.act
+    dev.flush_lines = lambda name, offsets: None
+    trace = str(tmp_path) + "/routes.jsonl"
+    cuts = P.Cuts(pool, dev, cp, pitch, 4, trace=trace)
+    words = dev.act.view(np.uint32)
+    U = [3, 1, 2, 6, 4, 5, 7, 0, 1]
+    items = [[(U[c], 0, 1)] for c in range(COLS)]
+    for c, items_c in enumerate(packets(items, base=BASE + pool.first[3].offset, slots=4)):
+        at = (cp[3] + c * pitch) // 4
+        words[at:at + len(items_c)] = items_c
+    # (no prefetch: the cut serves the union of the packets' items)
+    cuts.begin()
+    for c, items_c in enumerate(packets(items, base=BASE + pool.first[3].offset, slots=4)):
+        at = (cp[3] + c * pitch) // 4
+        words[at:at + len(items_c)] = items_c
+    cuts.cut(1)
+    tr = read_trace(trace)
+    assert set(tr) == {3} and sorted(tr[3][0]) == sorted(set(U))
+    plan = layer_plan(tr[3], E)
+    assert plan["hot_head"] >= 1
