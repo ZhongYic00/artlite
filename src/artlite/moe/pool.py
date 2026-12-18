@@ -100,6 +100,11 @@ class ExpertPool:
         self.decode_s = self.prefill_s = self.wait_s = 0.0
         self.prefetched = self.prefetch_misses = 0  # (the decode's lookahead: experts predicted, misses packed)
         self.prefetch_s = 0.0
+        self.prewarmed = 0
+        self.layer_uses = dict.fromkeys(self.layers, 0)
+        self.layer_misses = dict.fromkeys(self.layers, 0)
+        self.layer_prefetch = dict.fromkeys(self.layers, 0)
+        self.layer_prefetch_misses = dict.fromkeys(self.layers, 0)
         # (the prefill: the chunk's visits (layers), the next one to route, whether they are packed ahead, the visits
         # packed and not settled; the worker thread, its last job)
         self._visits: list[int] = []
@@ -156,20 +161,49 @@ class ExpertPool:
         counting as a use; a later demand that finds them resident does not pack them again."""
         if len(experts) == 0:
             return 0.0
+        experts = np.sort(np.asarray(experts, np.int64))  # (ascending: a layer's rows of a tensor read in file order)
         t0 = time.perf_counter()
         self.clock += 1
         miss = np.empty((self.C, 2), np.int64)  # (a local buffer: ``serve``'s is the demand's)
         m = _native.moe_pool_serve(np.ascontiguousarray(experts, np.int64), self.slot[L], self.expert[L], self.last[L],
                                    self.clock, miss)
         self.prefetched += len(experts)
+        self.layer_prefetch[L] += len(experts)
         if m:
             self.prefetch_misses += m
+            self.layer_prefetch_misses[L] += m
             self.prefetch_s += self.pack(L, [(int(e), self.slot_at(L, int(s))) for e, s in miss[:m]], release=False)
         return time.perf_counter() - t0
 
     def submit_prefetch(self, L: int, experts: np.ndarray) -> Future:
         """A prefetch job on the pool's worker (``settle`` waits for it)."""
         return self._submit(self.prefetch, L, experts)
+
+    def prewarm(self, orders: dict[int, list[int]]) -> None:
+        """Fill layer L's slots with its hot experts (a ranked list from a route trace: ``--moe-prewarm``), packing
+        them at load; the earlier an expert, the more recent its slot's LRU clock."""
+        t0 = time.perf_counter()
+        for L, ids in orders.items():
+            if L not in self.first:
+                continue
+            seen: list[int] = []
+            for e in ids:
+                e = int(e)
+                if 0 <= e < self.E and e not in seen:
+                    seen.append(e)
+            if not seen:
+                continue
+            n = min(len(seen), self.C)
+            self.slot[L][:] = -1
+            self.expert[L][:] = -1
+            self.expert[L][:n] = seen[:n]
+            self.slot[L][seen[:n]] = np.arange(n, dtype=np.int64)
+            self.clock += n
+            self.last[L][:n] = self.clock - np.arange(n, dtype=np.int64)
+            self.last[L][n:] = 0
+            self.pack(L, [(e, self.slot_at(L, s)) for s, e in enumerate(seen[:n])], release=False)
+            self.prewarmed += n
+        self.prefill_s += time.perf_counter() - t0
 
     # ------------------------------------------------------------------
     # The decode: experts made resident for a step
@@ -190,8 +224,10 @@ class ExpertPool:
         packs in ``threads`` threads, the file's pages given back at the next ``release`` (``Cuts``': while the NPU
         runs)."""
         self.uses += n
+        self.layer_uses[L] += n
         if m:
             self.misses += m
+            self.layer_misses[L] += m
             self.decode_s += self.pack(L, [(int(e), self.slot_at(L, int(f))) for e, f in self.missed[:m]],
                                        release=False)
 
@@ -329,9 +365,13 @@ class ExpertPool:
         """The counters, for a report: the decode's hits and packs, the prefill's packs and copies (the worker's
         seconds) and its waits for them."""
         hit = 1 - self.misses / max(self.uses, 1)
-        return (f"experts in {self.C} slots of {self.E}: decode {hit:.1%} of {self.uses} uses resident, "
-                f"{self.misses} packed in {self.decode_s:.2f} s; prefill {self.staged} staged and {self.slotted} into "
-                f"slots in {self.prefill_s:.2f} s, waited for {self.wait_s:.2f} s")
+        out = (f"experts in {self.C} slots of {self.E}: decode {hit:.1%} of {self.uses} uses resident, "
+               f"{self.misses} packed in {self.decode_s:.2f} s; prefill {self.staged} staged and {self.slotted} into "
+               f"slots in {self.prefill_s:.2f} s, waited for {self.wait_s:.2f} s")
+        if self.prefetched:
+            out += (f"; lookahead {self.prefetched} predicted, {self.prefetch_misses} packed in "
+                    f"{self.prefetch_s:.2f} s")
+        return out
 
 
 class Cuts:

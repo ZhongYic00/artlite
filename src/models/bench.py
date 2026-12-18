@@ -117,6 +117,9 @@ def arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--moe-prefetch", type=int, metavar="K",
                    help="with --moe-slots: K extra slots per layer for the experts predicted for the next MoE layer "
                    "(packed while the NPU runs the previous ones; default: 0, off)")
+    p.add_argument("--moe-prewarm", metavar="FILE",
+                   help="with --moe-slots: a JSON {layer: [expert ids]} (hot experts first, `moe.pool`'s "
+                   "`prewarm`): the pool's slots start filled with them")
     return p
 
 
@@ -353,8 +356,8 @@ def main(argv: list[str] | None = None) -> None:
         try:
             info, n_vocab = file_info(path)
             model = open_model(path, **spec_options(args),
-                               **({"moe_slots": args.moe_slots, "moe_prefetch": args.moe_prefetch}
-                                  if args.moe_slots else {}))
+                               **({"moe_slots": args.moe_slots, "moe_prefetch": args.moe_prefetch,
+                                   "moe_prewarm": args.moe_prewarm} if args.moe_slots else {}))
             npu = model.load(capacity=capacity)
         except (OSError, ValueError, NotImplementedError) as e:
             sys.exit(f"artlite-bench: {name}: {e}")

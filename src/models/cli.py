@@ -136,6 +136,9 @@ def arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--moe-prefetch", type=int, metavar="K",
                    help="with --moe-slots: K extra slots per layer for the experts predicted for the next MoE layer "
                    "(packed while the NPU runs the previous ones; default: 0, off)")
+    p.add_argument("--moe-prewarm", metavar="FILE",
+                   help="with --moe-slots: a JSON {layer: [expert ids]} (hot experts first, `moe.pool`'s "
+                   "`prewarm`): the pool's slots start filled with them")
     vis = p.add_argument_group("images in the prompt (Qwen3.5 / 3.6 / 3.8, MiniCPM-V 4.7, LFM3-VL)")
     vis.add_argument("--mmproj", type=model_path, help="the vision or speech encoder's GGUF file (mmproj-*.gguf), or a checkpoint directory (its vision tower)")
     vis.add_argument("--image", action="append", default=[],
@@ -443,7 +446,8 @@ def main(argv: list[str] | None = None) -> None:
     t0 = time.perf_counter()
     options = {"kv_k": args.kv_k, "mmproj": args.mmproj, "max_slices": args.max_slices,
                "image_min_tokens": args.image_min_tokens, "image_max_tokens": args.image_max_tokens,
-               "moe_slots": args.moe_slots, "moe_prefetch": args.moe_prefetch, **spec_options(args)}
+               "moe_slots": args.moe_slots, "moe_prefetch": args.moe_prefetch, "moe_prewarm": args.moe_prewarm,
+               **spec_options(args)}
     options = {k: v for k, v in options.items() if v is not None}  # (``open_model``'s)
     variables = {k: v for k, v in args.chat_template_kwargs.items() if k not in TEMPLATE_RESERVED} | \
         ({} if args.reasoning_effort == "default" else {"reasoning_effort": args.reasoning_effort})

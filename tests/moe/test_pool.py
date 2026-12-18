@@ -322,3 +322,20 @@ def test_prefetch_read_x() -> None:
         cuts.S = S
         got = cuts._read_x(0)
         assert got.shape == (S, K) and np.allclose(got, x[:S].astype(np.float32), atol=0.02)  # (bf16's rounding)
+
+
+def test_prewarm() -> None:
+    """Hot experts (a ranked list) fill the layer's slots at load in that order, earlier ones more recent, and are
+    packed once; other layers and unknown ids are ignored."""
+    E, C = 16, 4
+    pool = Recorded(C=C, E=E, layers=(0, 3))
+    pool.prewarm({0: [5, 3, 5, 99, 7], 3: [1]})
+    assert list(pool.expert[0]) == [5, 3, 7, -1]
+    assert [pool.slot[0][e] for e in (5, 3, 7)] == [0, 1, 2]
+    assert pool.last[0][0] > pool.last[0][1] > pool.last[0][2] and pool.last[0][3] == 0
+    assert pool.done[0][0] == 0 and [e for e, _ in pool.done[0][1]] == [5, 3, 7]
+    assert list(pool.expert[3])[:1] == [1] and pool.slot[3][1] == 0
+    assert pool.prewarmed == 4
+    pool.done.clear()
+    pool.serve(0, np.array([5, 3, 7]))
+    assert pool.done == []  # (all hot: no pack)
