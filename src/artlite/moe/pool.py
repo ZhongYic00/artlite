@@ -440,7 +440,7 @@ class Cuts:
             raise RuntimeError(f"layer {L}: {e}") from None
         pool.served(L, n, m)
         used = pool.expert[L][pool.last[L] == clock]  # (the experts this cut served: the slots at its clock)
-        if pred := self._predicted_ids.pop(L, None):
+        if (pred := self._predicted_ids.pop(L, None)) is not None and pred.size:
             pool.prefetch_reused += int(np.isin(used, pred).sum())
         if self._trace_path:
             # (an append per cut, closed at once: the trace is small and the file's descriptor stays clean)
