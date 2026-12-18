@@ -391,3 +391,21 @@ def test_trace_file(tmp_path: object) -> None:
     assert set(tr) == {3} and sorted(tr[3][0]) == sorted(set(U))
     plan = layer_plan(tr[3], E)
     assert plan["hot_head"] >= 1
+
+
+def test_prefetch_is_a_hint() -> None:
+    """A prefetch work failure doesn't stop the demand: ``_wait`` records the error and ``cut`` continues."""
+    E, C = 8, 8
+    pool = Recorded(C=C, E=E, layers=(0, 3))
+    pitch = 320
+    cp = {0: 1024, 3: 1024 + 2 * COLS * pitch}
+    dev = SimpleNamespace(act=np.zeros(4 * COLS * pitch + 1024, np.uint8))
+    dev.view = lambda name: dev.act
+    from artlite.moe.pool import Cuts
+    cuts = Cuts(pool, dev, cp, pitch, 4)
+    from concurrent.futures import Future
+    f: Future = Future()
+    f.set_exception(OSError("disk gone"))
+    cuts._jobs[3] = f
+    cuts._wait(3)
+    assert cuts._prefetch_error and "disk gone" in cuts._prefetch_error and 3 not in cuts._jobs
