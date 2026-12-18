@@ -325,13 +325,26 @@ def pack_digest(image: Any) -> str:
     rows = getattr(image, "R", None)
     if isinstance(rows, dict):
         h.update(json.dumps({str(k): int(v) for k, v in sorted(rows.items())}, sort_keys=True).encode())
+    import glob as _glob
     import os as _os
 
+    import artlite.formats as _formats
+
     from .. import decode as _decode
-    for mod in (_decode.image, __import__("artlite.formats", fromlist=["FORMATS"])):
-        src = getattr(mod, "__file__", None)
+    fmt_file = getattr(_formats, "__file__", None)
+    fmt_dir = _os.path.dirname(fmt_file) if fmt_file else ""
+    files = [getattr(_decode.image, "__file__", "")]
+    if fmt_dir and _os.path.isdir(fmt_dir):
+        for pat in ("*.py", "*.jinja"):
+            files += sorted(_glob.glob(_os.path.join(fmt_dir, pat)))
+    csrc = _os.path.join(_os.path.dirname(_os.path.dirname(_os.path.dirname(_os.path.dirname(
+        _os.path.abspath(__file__))))), "csrc", "artlite", "tile_pack.cpp")
+    if _os.path.exists(csrc):
+        files.append(csrc)
+    for src in files:
         if src and _os.path.exists(src):
             with open(src, "rb") as f:
+                h.update(_os.path.basename(src).encode())
                 h.update(f.read())
     lay = layout_of_image(image)
     h.update(json.dumps({"layers": [int(L) for L in lay.layers],
