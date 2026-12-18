@@ -193,6 +193,11 @@ class ExpertPool:
             self.release()
         return time.perf_counter() - t0
 
+    def close(self) -> None:
+        """Close the sidecar reader's descriptors (if any)."""
+        if self.sidecar_reader is not None:
+            self.sidecar_reader.close()
+
     def release(self) -> None:
         """Give the file's pages that packs read back (whole tensors: the page faults map the pages around an
         expert's too)."""
@@ -498,6 +503,8 @@ class ExpertPool:
                     f"({self.wn_bytes / 1e6:.1f} MB) in {self.wn_s:.2f} s")
         if self.sidecar_reader is not None:
             r = self.sidecar_reader
+            if self.sidecar is not None and getattr(self.sidecar, "warnings", None):
+                out += f"; sidecar provenance warnings: {len(self.sidecar.warnings)} (model file moved/copied?)"
             out += (f"; sidecar {self.sidecar_hits} of {self.sidecar_hits + self.sidecar_fallback} packs: "
                     f"{r.bytes / 1e6:.1f} MB in {self.sidecar_s:.2f} s "
                     f"({r.bytes / 1e6 / max(self.sidecar_s, 1e-9):.0f} MB/s), fallback {self.sidecar_fallback} "

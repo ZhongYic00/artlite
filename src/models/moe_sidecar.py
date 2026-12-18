@@ -57,6 +57,7 @@ from artlite.moe.sidecar import (
     load_manifest,
     manifest_digest,
     model_files,
+    pack_digest,
 )
 
 
@@ -136,6 +137,8 @@ def _write_sidecar(
         "n_experts": int(n_experts), "layers": [int(L) for L in layers],
         "count": len(entries), "entries_bytes": int(os.path.getsize(out)),
         "entries": entries,
+        "pack_digest": pack_digest(image),
+        "pack_rows": int(PACK_ROWS),
     }
     man["digest"] = manifest_digest(man)
     mtmp = manifest + f".tmp.{os.getpid()}"

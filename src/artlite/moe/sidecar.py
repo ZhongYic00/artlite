@@ -20,6 +20,7 @@ entries, bytes, seconds, direct and buffered reads, CRCs and fallbacks for the p
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import stat
@@ -30,6 +31,8 @@ from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
+
+from .. import _native
 
 MAGIC = "ALMOESIDECAR"
 VERSION = 1
@@ -132,9 +135,10 @@ def model_files(gguf: Any, extra: list[str] | None = None) -> list[dict[str, Any
     return out
 
 
-def check_model_files(gguf: Any, files: list[dict[str, Any]]) -> None:
-    """Raise ``ValueError`` unless the GGUF's shards match the manifest's file records: the same names (in order),
-    sizes, mtimes (ns) and inodes; a moved or copied model file is refused too."""
+def check_model_files(gguf: Any, files: list[dict[str, Any]], *, warnings: list[str] | None = None) -> None:
+    """Raise ``ValueError`` unless the GGUF's shards match the manifest's hard records: the same names (in order) and
+    sizes; mtime (ns) and inode mismatches (a moved/copied model file) are recorded in ``warnings`` when given, else
+    raise (strict mode)."""
     shard_paths = [p if isinstance(p, str) else p[0] for p in gguf.shards]
     shards = [os.path.basename(p) for p in shard_paths]
     names = [f["name"] for f in files[:len(shards)]]
@@ -147,10 +151,13 @@ def check_model_files(gguf: Any, files: list[dict[str, Any]]) -> None:
         st = os.stat(p)
         if int(st.st_size) != f["size"]:
             raise ValueError(f"{p}: size {st.st_size} != manifest {f['size']}")
-        if "mtime_ns" in f and int(st.st_mtime_ns) != f["mtime_ns"]:
-            raise ValueError(f"{p}: mtime_ns {st.st_mtime_ns} != manifest {f['mtime_ns']} (model file changed?)")
-        if "inode" in f and int(st.st_ino) != f["inode"]:
-            raise ValueError(f"{p}: inode {st.st_ino} != manifest {f['inode']} (model file replaced?)")
+        for key, got, err in (("mtime_ns", int(st.st_mtime_ns), "model file changed?"),
+                              ("inode", int(st.st_ino), "model file replaced?")):
+            if key in f and got != f[key]:
+                msg = f"{p}: {key} {got} != manifest {f[key]} ({err})"
+                if warnings is None:
+                    raise ValueError(msg)
+                warnings.append(msg)
 
 
 def _entries_payload(entries: list[dict[str, Any]]) -> bytes:
@@ -262,7 +269,8 @@ def check_layout(m: dict[str, Any], image: Any) -> None:
             raise TypeError(f"sidecar manifest: layer {L} is missing from layout.layers")
         if int(ml.get("slots", -1)) != want.slots[L]:
             raise ValueError(f"sidecar manifest: layer {L}: {ml.get('slots')} slots != the image's {want.slots[L]} "
-                             f"(built for another slot plan?)")
+                             f"(built for another slot plan? the image's slots = --moe-slots + --moe-prefetch; "
+                             f"rebuild the sidecar with --slots {want.slots[L]} or --slot-plan)")
         if int(ml.get("run_bytes", -1)) != want.run_bytes[L]:
             raise ValueError(f"sidecar manifest: layer {L}: run_bytes {ml.get('run_bytes')} != the image's "
                              f"{want.run_bytes[L]} (built for another slot layout?)")
@@ -308,6 +316,30 @@ def _sidecar_path(m: dict[str, Any], manifest_path: str, sidecar: str | None = N
     return os.path.abspath(sc)
 
 
+def pack_digest(image: Any) -> str:
+    """The packing fingerprint of `image`: its tile bytes, slab layout and the tile formats' Python sources. A
+    sidecar built with another packer / tile layout is refused at load (the entry CRCs only prove the file matches
+    what was built, not that the runtime packs the same way)."""
+    h = hashlib.sha256()
+    h.update(f"tile_bytes={int(getattr(image, 'tile_bytes', 0))};nsb={int(getattr(image, 'nsb', 0))};".encode())
+    rows = getattr(image, "R", None)
+    if isinstance(rows, dict):
+        h.update(json.dumps({str(k): int(v) for k, v in sorted(rows.items())}, sort_keys=True).encode())
+    import os as _os
+
+    from .. import decode as _decode
+    for mod in (_decode.image, __import__("artlite.formats", fromlist=["FORMATS"])):
+        src = getattr(mod, "__file__", None)
+        if src and _os.path.exists(src):
+            with open(src, "rb") as f:
+                h.update(f.read())
+    lay = layout_of_image(image)
+    h.update(json.dumps({"layers": [int(L) for L in lay.layers],
+                         "run_bytes": {str(L): int(n) for L, n in lay.run_bytes.items()},
+                         "slabs": {str(L): lay.layer_dict(L)["slabs"] for L in lay.layers}}, sort_keys=True).encode())
+    return h.hexdigest()
+
+
 @dataclass(frozen=True)
 class Entry:
     """One (layer, expert) entry of the sidecar: its byte offset and length in the file, its CRC32."""
@@ -335,6 +367,7 @@ class Sidecar:
         self.layers = tuple(int(L) for L in (manifest.get("layers") or sorted({L for L, _ in self.entries})))
         self.run_bytes = {int(L): int(n) for L, n in manifest["layout"]["run_bytes"].items()}
         self.n_experts = int(manifest.get("n_experts") or 0)
+        self.warnings: list[str] = list(manifest.get("_warnings") or [])
 
     def check_image(self, image: Any) -> None:
         """Raise ``ValueError`` unless this sidecar's manifest is the slot layout of ``image`` (``check_layout``)."""
@@ -354,7 +387,7 @@ class Sidecar:
 
 
 def load_sidecar(manifest_path: str, *, image: Any | None = None, gguf: Any | None = None,
-                 sidecar: str | None = None) -> Sidecar:
+                 sidecar: str | None = None, strict: bool = False) -> Sidecar:
     """Load and check a sidecar's manifest against the image and the GGUF (when given): the layout (layers, slots,
     run_bytes, slab regions, expert count), the model files (names, sizes, mtimes, inodes), every entry inside the
     sidecar file. Raises ``FileNotFoundError`` for a missing sidecar, ``ValueError`` for any mismatch."""
@@ -374,8 +407,15 @@ def load_sidecar(manifest_path: str, *, image: Any | None = None, gguf: Any | No
                              f"({off}+{n} > {size})")
     if image is not None:
         check_layout(m, image)
+        want_pd = pack_digest(image)
+        got_pd = m.get("pack_digest")
+        if got_pd is not None and got_pd != want_pd:
+            raise ValueError(f"{manifest_path}: pack_digest {got_pd[:12]}... != the current packer's {want_pd[:12]}... "
+                             f"(built with another packer or tile layout? rebuild the sidecar)")
     if gguf is not None:
-        check_model_files(gguf, m["model"]["files"])
+        warns: list[str] = []
+        check_model_files(gguf, m["model"]["files"], warnings=None if strict else warns)
+        m["_warnings"] = warns
         meta = getattr(gguf, "meta", None) or {}
         arch = meta.get("general.architecture", "")
         ne = meta.get(f"{arch}.expert_count") if arch else None
@@ -497,7 +537,7 @@ class SidecarReader:
                         self.dio_reads += 1
                         self.dio_bytes += en.nbytes
                         self._check(en, buf)  # (the CRC first: a mismatch leaves the slot alone)
-                        np.copyto(out, buf[:en.nbytes])
+                        _native.stream_copy(out, [(0, buf[:en.nbytes])])  # (sfence: the NPU reads the slot)
                         self._done(en, t0)
                         return
                 # (an entry whose padded read would pass the file end: buffered for it)
@@ -506,7 +546,7 @@ class SidecarReader:
             self.buffered_reads += 1
             self.buffered_bytes += en.nbytes
             self._check(en, buf)  # (the CRC first: a mismatch leaves the slot alone)
-            np.copyto(out, buf[:en.nbytes])
+            _native.stream_copy(out, [(0, buf[:en.nbytes])])  # (sfence: the NPU reads the slot)
             self._done(en, t0)
 
     def _done(self, en: Entry, t0: float) -> None:

@@ -375,3 +375,38 @@ def test_cli_args() -> None:
     assert a.moe_sidecar == "m.json" and a.moe_direct is True
     a = cli_options.arg_parser(env=False).parse_args(["--moe-sidecar", "m.json", "--moe-direct"])
     assert a.moe_sidecar == "m.json" and a.moe_direct is True
+
+
+def test_pack_digest_refuses_other_packer(tmp_path: object) -> None:
+    """The manifest's pack_digest is checked against the image's current packing fingerprint; a sidecar built with
+    another packer/tile layout is refused, and the builder/runtime fingerprints agree."""
+    from artlite.moe.sidecar import pack_digest
+    from models.moe_sidecar import pack_digest as builder_digest
+    _out, _man, m, g = _write(tmp_path, {0: [1]})
+    img = FakeImage()
+    assert builder_digest(img) == pack_digest(img) and m["pack_digest"] == pack_digest(img)
+    m2 = json.loads(json.dumps(m))
+    m2["pack_digest"] = "0" * 64
+    m2["digest"] = S.manifest_digest(m2)
+    man2 = str(tmp_path) + "/bad.json"
+    with open(man2, "w") as f:
+        json.dump(m2, f)
+    with pytest.raises(ValueError, match="pack_digest"):
+        RS.load_sidecar(man2, image=img, gguf=g)
+
+
+def test_model_file_mtime_is_soft(tmp_path: object) -> None:
+    """A model file moved/copied (mtime or inode changed, same name and size) loads with a warning by default; strict
+    mode refuses it. A size change is always refused."""
+    import os
+    _out, man, _m, g = _write(tmp_path, {0: [1]})
+    p = g.shards[0][0]
+    os.utime(p, (1, 1))
+    sc = RS.load_sidecar(man, image=FakeImage(), gguf=g)
+    assert sc.warnings and "mtime_ns" in sc.warnings[0]
+    with pytest.raises(ValueError, match="mtime_ns"):
+        RS.load_sidecar(man, image=FakeImage(), gguf=g, strict=True)
+    with open(p, "ab") as f:
+        f.write(b"x")
+    with pytest.raises(ValueError, match="size"):
+        RS.load_sidecar(man, image=FakeImage(), gguf=g)
