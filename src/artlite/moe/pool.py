@@ -33,6 +33,7 @@ the process's RSS does not grow with the experts it read. From the page cache an
 batch and ~0.21 ms alone in a decode step, from the disk in ~1.4 ms (scattered reads of 0.6 MB, ~1.3 GB/s on Strix
 Halo's SSD)."""
 
+import json
 import os
 import threading
 import time
@@ -103,6 +104,7 @@ class ExpertPool:
         self.decode_s = self.prefill_s = self.wait_s = 0.0
         self.prefetched = self.prefetch_misses = 0  # (the decode's lookahead: experts predicted, misses packed)
         self.prefetch_s = 0.0
+        self.prefetch_reused = 0  # (predicted experts that a demand found resident)
         self.prewarmed = 0
         self.layer_uses = dict.fromkeys(self.layers, 0)
         self.layer_misses = dict.fromkeys(self.layers, 0)
@@ -372,8 +374,8 @@ class ExpertPool:
                f"{self.misses} packed in {self.decode_s:.2f} s; prefill {self.staged} staged and {self.slotted} into "
                f"slots in {self.prefill_s:.2f} s, waited for {self.wait_s:.2f} s")
         if self.prefetched:
-            out += (f"; lookahead {self.prefetched} predicted, {self.prefetch_misses} packed in "
-                    f"{self.prefetch_s:.2f} s")
+            out += (f"; lookahead {self.prefetched} predicted, {self.prefetch_misses} packed, "
+                    f"{self.prefetch_reused} reused by demand in {self.prefetch_s:.2f} s")
         return out
 
 
@@ -386,7 +388,7 @@ class Cuts:
 
     def __init__(self, pool: ExpertPool, dev: Any, cp: dict[int, int], pitch: int, slots: int, *,
                  moe_in: dict[int, tuple[int, int]] | None = None, packed: bool = False, prefetch: int = 0,
-                 horizon: int = 1):
+                 horizon: int = 1, trace: str | None = None):
         self.pool, self.dev = pool, dev
         self._slots = slots
         self.moe_in = moe_in or {}
@@ -394,6 +396,8 @@ class Cuts:
         self.prefetch = prefetch
         self.horizon = horizon
         self.S = 1
+        self._trace_path = trace
+        self._predicted_ids: dict[int, np.ndarray] = {}
         self._jobs: dict[int, Future] = {}
         self._router_w: dict[int, np.ndarray] = {}
         self._prefetch_error: str | None = None
@@ -428,12 +432,20 @@ class Cuts:
         self._wait(L)
         pool.release()  # (the last cut's packs: the NPU runs the layer meanwhile)
         pool.clock += 1
+        clock = pool.clock
         try:
             m, n = _native.moe_pool_cut(self.words, self.probe[L], self.len_w[L], self.base[L], pool.stride(L),
-                                        pool.slot[L], pool.expert[L], pool.last[L], pool.clock, pool.missed, POLL_S)
+                                        pool.slot[L], pool.expert[L], pool.last[L], clock, pool.missed, POLL_S)
         except _native.Error as e:  # (never pushed: an address outside the image would fault or hang the dispatch)
             raise RuntimeError(f"layer {L}: {e}") from None
         pool.served(L, n, m)
+        used = pool.expert[L][pool.last[L] == clock]  # (the experts this cut served: the slots at its clock)
+        if pred := self._predicted_ids.pop(L, None):
+            pool.prefetch_reused += int(np.isin(used, pred).sum())
+        if self._trace_path:
+            # (an append per cut, closed at once: the trace is small and the file's descriptor stays clean)
+            with open(self._trace_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps({"layer": L, "experts": [used.tolist()]}) + "\n")
         self._start_prefetch(k)
 
     def _wait(self, L: int) -> None:
@@ -519,7 +531,9 @@ class Cuts:
             ids = self._predicted(x @ w.T, self.prefetch)
             if not ids:
                 continue
-            self._jobs[t] = self.pool.submit_prefetch(t, np.asarray(ids, np.int64))
+            arr = np.asarray(ids, np.int64)
+            self._predicted_ids[t] = arr
+            self._jobs[t] = self.pool.submit_prefetch(t, arr)
 
 
 # the header words of a control task's writes (``route.packet_words``: per BD two writes of a stream header and a

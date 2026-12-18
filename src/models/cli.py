@@ -141,6 +141,8 @@ def arg_parser() -> argparse.ArgumentParser:
                    "`prewarm`): the pool's slots start filled with them")
     p.add_argument("--moe-slot-plan", metavar="FILE",
                    help="like --moe-slots, per layer: a JSON {layer: slots} (all layers listed)")
+    p.add_argument("--moe-route-trace", metavar="FILE",
+                   help="with an expert pool: append the decode routing ({layer, experts}) of every cut to FILE as JSONL (moe_order reads it)")
     vis = p.add_argument_group("images in the prompt (Qwen3.5 / 3.6 / 3.8, MiniCPM-V 4.7, LFM3-VL)")
     vis.add_argument("--mmproj", type=model_path, help="the vision or speech encoder's GGUF file (mmproj-*.gguf), or a checkpoint directory (its vision tower)")
     vis.add_argument("--image", action="append", default=[],
@@ -449,7 +451,8 @@ def main(argv: list[str] | None = None) -> None:
     options = {"kv_k": args.kv_k, "mmproj": args.mmproj, "max_slices": args.max_slices,
                "image_min_tokens": args.image_min_tokens, "image_max_tokens": args.image_max_tokens,
                "moe_slots": args.moe_slots, "moe_prefetch": args.moe_prefetch, "moe_prewarm": args.moe_prewarm,
-               "moe_slot_plan": args.moe_slot_plan, **spec_options(args)}
+               "moe_slot_plan": args.moe_slot_plan, "moe_route_trace": args.moe_route_trace,
+               **spec_options(args)}
     options = {k: v for k, v in options.items() if v is not None}  # (``open_model``'s)
     variables = {k: v for k, v in args.chat_template_kwargs.items() if k not in TEMPLATE_RESERVED} | \
         ({} if args.reasoning_effort == "default" else {"reasoning_effort": args.reasoning_effort})
