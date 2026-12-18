@@ -70,6 +70,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--n-experts", type=int, default=256)
     p.add_argument("--out", required=True, help="JSON of the plan per layer")
     p.add_argument("--prewarm", help="JSON {layer: [expert ids]} for --moe-prewarm")
+    p.add_argument("--budget", type=int, default=0,
+                   help="total slots over the layers (default 0: no plan); writes --slots")
+    p.add_argument("--slots", help="JSON {layer: slots} for --moe-slot-plan (with --budget)")
     a = ap.parse_args(argv)
     trace = read_trace(a.trace)
     if not trace:
@@ -79,6 +82,12 @@ def main(argv: list[str] | None = None) -> int:
     if a.prewarm:
         order = {str(L): p["ranked"][:p["hot_head"]] for L, p in plan.items()}
         Path(a.prewarm).write_text(json.dumps(order) + "\n", encoding="utf-8")
+    if a.budget and a.slots:
+        # (the hot head of each layer scaled to the budget: at least 1 slot, at most the layer's active experts)
+        heads = {L: p["hot_head"] for L, p in plan.items()}
+        total = max(sum(heads.values()), 1)
+        slots = {L: max(1, round(h * a.budget / total)) for L, h in heads.items()}
+        Path(a.slots).write_text(json.dumps({str(L): c for L, c in sorted(slots.items())}) + "\n", encoding="utf-8")
     print(f"{len(plan)} layers -> {a.out}", file=sys.stderr)
     return 0
 
