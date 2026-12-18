@@ -102,7 +102,7 @@ pages it reads: reclaimable); decode 18.8 tokens/s at 1K instead of 21.3 and 17.
 of 8K tokens or more takes about as long as with all experts in memory (8K: 5.6 s; 32K: 25.3 s instead of 24.4),
 shorter ones 1.1-1.25x as long (1K: 1.15 s instead of 1.05); the first prompt after loading also fills the slots
 (1K: 1.4 s). A miss costs ~0.2 ms while the system's file cache holds the model file, ~1.4 ms read from the disk; the
-summary on stderr counts them. It runs without a drafter, one sequence at a time.
+summary on stderr counts them. It runs one sequence at a time.
 
 ## Images
 

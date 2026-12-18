@@ -175,8 +175,6 @@ class NpuQwen(OverlayModel):
         if sequences > 1 and dflash:
             raise ValueError("several sequences: without a DFlash2 drafter (its records follow one sequence)")
         pool = weights.image.pool if weights is not None else pool
-        if pool and (drafter is not None or dflash):
-            raise ValueError("an expert pool (pool, --moe-slots) runs without a drafter")
         self.gguf = gguf
         cfg = QwenConfig.from_gguf(gguf)
         if cfg.hc and sequences > 1:  # (hyper-connections: its MTP block drafts from a buffer of its own, ``drafter_file``)
@@ -602,8 +600,7 @@ class Qwen(Model):
     MTP block out); draft-mtp, draft-dflash: that one, which must exist; ``draft_model``: that file. ``readout``: open
     any file as a readout model (``readouts.readout_model``: its prompts' rows alone, no LM head on the NPU; MOSS-Image's
     text encoder from a chat model's file). ``moe_slots``: an MoE model's experts per layer in the weight image
-    (``artlite.moe.pool``; 0: all), the others packed from the file when a token routes to them; one sequence, no
-    drafter (``spec_type`` auto: none)."""
+    (``artlite.moe.pool``; 0: all), the others packed from the file when a token routes to them; one sequence."""
 
     name = "Qwen3.5"
     thinks = True
@@ -634,9 +631,6 @@ class Qwen(Model):
             if not 0 < moe_slots < self.cfg.n_experts:
                 raise ValueError(f"{path}: --moe-slots of 1 .. {self.cfg.n_experts - 1} (its MoE layers' experts)"
                                  if self.cfg.n_experts else f"{path}: --moe-slots is an MoE model's (no experts)")
-            if spec_type not in ("auto", "none") or draft_model is not None:
-                raise ValueError("--moe-slots runs without a drafter (--spec-type none)")
-            spec_type = "none"
         kind = (drafter_type(spec_type, draft_model, ("draft-mtp", "draft-dflash"), self.name) if self.generates
                 else "none")
         if kind == "draft-dflash" and mmproj is not None:

@@ -113,7 +113,7 @@ def arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--moe-slots", type=int, metavar="N",
                    help="an MoE model's experts per layer in the weight image (Qwen4 35B-A3B, Qwen3.6 35B-A3B; "
                    "default: 0, all): the others are packed from the model file when a token routes to them, with "
-                   "less memory and slower prompts and steps (no drafter, one sequence)")
+                   "less memory and slower prompts and steps (one sequence)")
     return p
 
 
