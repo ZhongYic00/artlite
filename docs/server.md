@@ -714,6 +714,7 @@ Generation:
 | `--moe-prewarm FILE` | with `--moe-slots`: the hot experts (JSON), as [artlite-cli](cli.md#text)'s |
 | `--moe-slot-plan FILE` | per-layer slots (JSON), as [artlite-cli](cli.md#text)'s |
 | `--moe-route-trace FILE` | with an expert pool: append the decode routing (`{layer, experts}`) of every cut to FILE as JSONL, for `moe_order` |
+| `--moe-io-threads N` | with an expert pool: worker pack threads (default 0: half the CPUs, at most 12) |
 | `--temp`, `--top-k`, `--top-p`, `--min-p`, `--repeat-penalty`, `--repeat-last-n`, `--presence-penalty`, `--frequency-penalty` | sampling defaults (default: the model's), as [artlite-cli](cli.md)'s |
 | `-s SEED`, `--seed` | sampling seed (default -1: random per request) |
 | `-rea on\|off\|auto`, `--reasoning` | let a model with a thinking mode think first (auto: when it has one; default off); a request's `chat_template_kwargs.enable_thinking` and the UI's toggle override it |

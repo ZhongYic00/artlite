@@ -100,6 +100,8 @@ def arg_parser(*, env: bool = True) -> argparse.ArgumentParser:
                      help="like --moe-slots, per layer: a JSON {layer: slots} (all layers listed)")
     gen.add_argument("--moe-route-trace", metavar="FILE",
                      help="with an expert pool: append the decode routing ({layer, experts}) of every cut to FILE as JSONL (moe_order reads it)")
+    gen.add_argument("--moe-io-threads", type=int, metavar="N",
+                     help="with an expert pool: worker pack threads (default 0: the machine's half, at most 12)")
     gen.add_argument("--temp", type=float, help="sampling temperature (default: the model's; 0: greedy)")
     gen.add_argument("--top-k", type=int, help="sample among the k most likely tokens (default: the model's)")
     gen.add_argument("--top-p", type=float, help="nucleus sampling threshold (default: the model's)")

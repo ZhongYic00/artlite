@@ -124,6 +124,8 @@ def arg_parser() -> argparse.ArgumentParser:
                    help="like --moe-slots, per layer: a JSON {layer: slots} (all layers listed)")
     p.add_argument("--moe-route-trace", metavar="FILE",
                    help="with an expert pool: append the decode routing ({layer, experts}) of every cut to FILE as JSONL (moe_order reads it)")
+    p.add_argument("--moe-io-threads", type=int, metavar="N",
+                   help="with an expert pool: worker pack threads (default 0: the machine's half, at most 12)")
     return p
 
 
@@ -362,7 +364,7 @@ def main(argv: list[str] | None = None) -> None:
             model = open_model(path, **spec_options(args),
                                **({"moe_slots": args.moe_slots, "moe_prefetch": args.moe_prefetch,
                                    "moe_prewarm": args.moe_prewarm, "moe_slot_plan": args.moe_slot_plan,
-                                   "moe_route_trace": args.moe_route_trace}
+                                   "moe_route_trace": args.moe_route_trace, "moe_io_threads": args.moe_io_threads}
                                   if (args.moe_slots or args.moe_slot_plan) else {}))
             npu = model.load(capacity=capacity)
         except (OSError, ValueError, NotImplementedError) as e:
