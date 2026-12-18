@@ -167,7 +167,8 @@ class NpuQwen(OverlayModel):
 
     def __init__(self, gguf: GGUFFile, *, capacity: int = 4096, threads: int = 0, prefill: bool = True,
                  sizes: tuple[int, ...] | None = None, weights: WeightBuffer | None = None, drafter: str | None = "",
-                 dflash: str | None = None, readout: bool = False, sequences: int = 1, pool: int = 0):
+                 dflash: str | None = None, readout: bool = False, sequences: int = 1, pool: int = 0,
+                 prefetch: int = 0):
         """weights: the weight image's buffer, allocated ahead (``WeightBuffer``); readout: a readout model
         (``models.readouts.readout_model``): the prefill's precise variants and packed chunks (``QwenPrefill``'s
         ``precise``, ``pack``), no text generation (``generates``: its image holds no LM head); pool: an MoE model's
@@ -197,7 +198,7 @@ class NpuQwen(OverlayModel):
                                    gu=draft_gate_up(mtp) if mtp is not None else frozenset(),
                                    drafts=mtp is not None or bool(dflash) or (own and bool(cfg.nextn_layers)),
                                    sequences=sequences, taps=taps or (),
-                                   slots=16 if sixteen else 8 if dflash and cfg.moe else None)
+                                   slots=16 if sixteen else 8 if dflash and cfg.moe else None, prefetch=prefetch)
         self.cfg = self.overlay.cfg
         self.engram = Engram(gguf, cfg.engram) if cfg.engram is not None else None
         self.causal = self.cfg.causal
@@ -620,17 +621,19 @@ class Qwen(Model):
 
     def __init__(self, path: str, *, mmproj: str | None = None, max_slices: int | None = None,
                  image_min_tokens: int | None = None, image_max_tokens: int | None = None, spec_type: str = "auto",
-                 draft_model: str | None = None, readout: bool = False, moe_slots: int = 0):
+                 draft_model: str | None = None, readout: bool = False, moe_slots: int = 0, moe_prefetch: int = 0):
         self.gguf = open_weights(path)
         self.cfg = QwenConfig.from_gguf(self.gguf)
         self.generates = not (readout or readout_model(self.gguf.meta, self.gguf.arch))
         # (a readout model drafts nothing: its prompts only)
         if self.cfg.hc:
             self.name = "Qwen4"
-        if moe_slots:
-            if not 0 < moe_slots < self.cfg.n_experts:
-                raise ValueError(f"{path}: --moe-slots of 1 .. {self.cfg.n_experts - 1} (its MoE layers' experts)"
-                                 if self.cfg.n_experts else f"{path}: --moe-slots is an MoE model's (no experts)")
+        if moe_prefetch and not moe_slots:
+            raise ValueError("--moe-prefetch runs with an expert pool (--moe-slots)")
+        self.moe_prefetch = moe_prefetch
+        if moe_slots and not 0 < moe_slots < self.cfg.n_experts:
+            raise ValueError(f"{path}: --moe-slots of 1 .. {self.cfg.n_experts - 1} (its MoE layers' experts)"
+                             if self.cfg.n_experts else f"{path}: --moe-slots is an MoE model's (no experts)")
         kind = (drafter_type(spec_type, draft_model, ("draft-mtp", "draft-dflash"), self.name) if self.generates
                 else "none")
         if kind == "draft-dflash" and mmproj is not None:
@@ -652,7 +655,8 @@ class Qwen(Model):
             if sixteen:
                 return QwenImage(self.gguf, self.cfg, mtp=False, dflash=dflash_taps(self.dflash), sixteen=True, tails=False)
             return QwenImage(self.gguf, self.cfg, mtp=self.mtp == "", vocab=None if self.generates else READOUT_VOCAB,
-                             pairs=self.generates, dflash=dflash_taps(self.dflash), eight=eight, pool=moe_slots)
+                             pairs=self.generates, dflash=dflash_taps(self.dflash), eight=eight,
+                             pool=moe_slots + moe_prefetch if moe_slots else 0)
 
         eight = (self.mtp is not None or self.dflash is not None) and self._eight()
         image = lay_out(eight)
@@ -736,7 +740,7 @@ class Qwen(Model):
         asked for, a DFlash2 drafter's place too, else the MTP drafter asked for: an MTP file's, ``drafter_file``)"""
         if sequences == 1:
             self._npu = NpuQwen(self.gguf, capacity=capacity, prefill=prefill, weights=self.weights, drafter=self.mtp,
-                                dflash=self.dflash, readout=not self.generates)
+                                dflash=self.dflash, readout=not self.generates, prefetch=self.moe_prefetch)
             return self._npu
         if self.weights.image.pool:
             raise ValueError("--moe-slots runs one sequence (artlite-server -np 1)")

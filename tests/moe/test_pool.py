@@ -270,3 +270,55 @@ def test_place() -> None:
             assert np.array_equal(out[at:at + n], resident[e * n:(e + 1) * n]), (L, e)
             assert out[at:at + n].any()
             assert not out[at - 64:at].any() and not out[at + n:at + n + 64].any()
+
+
+def test_prefetch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A cut predicts the next MoE layer's experts from its router input x and the next layer's router weights and
+    packs them on the pool's worker while the NPU runs the next part; a demand that finds them resident packs nothing."""
+    E, C = 16, 8
+    pool = Recorded(C=C, E=E, layers=(0, 3))
+    pool.img.cfg = None
+    pitch = 320
+    cp = {0: 1024, 3: 1024 + 2 * COLS * pitch}
+    off, K = 64, 16
+    dev = SimpleNamespace(act=np.zeros(off + 2 * 4 * K + 4 * COLS * pitch + 2048, np.uint8))
+    dev.view = lambda name: dev.act
+    dev.flush_lines = lambda name, offsets: None
+    dev.fetch = lambda name, o, n: None
+    cuts = P.Cuts(pool, dev, cp, pitch, 4, moe_in={0: (off, K), 3: (off, K)}, prefetch=2)
+    x = np.zeros((1, K), np.float32); x[0, 0] = 1.0
+    from artlite.decode.protocol import interleave
+    dev.act[off:off + 2 * 4 * K] = interleave(x, 4).view(np.uint8).reshape(-1)
+    w = np.zeros((E, K), np.float32); w[2, 0] = 5; w[5, 0] = 4; w[7, 0] = 1
+    cuts._router_w[3] = w
+    cuts.S = 1
+    cuts._start_prefetch(0)
+    fut = cuts._jobs.pop(3, None)
+    assert fut is not None
+    fut.result()
+    assert pool.slot[3][2] >= 0 and pool.slot[3][5] >= 0
+    pool.done.clear()
+    pool.serve(3, np.array([2, 5]))
+    assert pool.done == []
+
+
+def test_prefetch_read_x() -> None:
+    """The router input x is read from the layer's ``moe_in`` region in the layout of a packed design's S slots
+    (``packed_slots(S)``): S = 1 and 8 slots of a design of 8."""
+    from artlite.decode.protocol import interleave, packed_slots
+    from artlite.moe.pool import Cuts
+
+    E, C, K, off = 16, 8, 16, 128
+    pool = Recorded(C=C, E=E, layers=(0, 3))
+    dev = SimpleNamespace(act=np.zeros(off + 2 * 8 * K + 1024, np.uint8))
+    dev.view = lambda name: dev.act
+    dev.fetch = lambda name, o, n: None
+    cuts = Cuts(pool, dev, {0: 1024, 3: 2048}, 320, 8, moe_in={0: (off, K)}, packed=True, prefetch=2)
+    x = np.arange(8 * K, dtype=np.float32).reshape(8, K) * 0.01
+    for S in (1, 8):
+        sp = packed_slots(S)
+        dev.act[off:off + 2 * 8 * K] = 0
+        dev.act[off:off + 2 * sp * K] = interleave(x[:S], sp).view(np.uint8).reshape(-1)
+        cuts.S = S
+        got = cuts._read_x(0)
+        assert got.shape == (S, K) and np.allclose(got, x[:S].astype(np.float32), atol=0.02)  # (bf16's rounding)

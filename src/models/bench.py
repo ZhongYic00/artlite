@@ -114,6 +114,9 @@ def arg_parser() -> argparse.ArgumentParser:
                    help="an MoE model's experts per layer in the weight image (Qwen4 35B-A3B, Qwen3.6 35B-A3B; "
                    "default: 0, all): the others are packed from the model file when a token routes to them, with "
                    "less memory and slower prompts and steps (one sequence)")
+    p.add_argument("--moe-prefetch", type=int, metavar="K",
+                   help="with --moe-slots: K extra slots per layer for the experts predicted for the next MoE layer "
+                   "(packed while the NPU runs the previous ones; default: 0, off)")
     return p
 
 
@@ -349,7 +352,9 @@ def main(argv: list[str] | None = None) -> None:
         capacity = auto_capacity(max(t.n_depth + t.n_prompt + t.n_gen for t in group))
         try:
             info, n_vocab = file_info(path)
-            model = open_model(path, **spec_options(args), **({"moe_slots": args.moe_slots} if args.moe_slots else {}))
+            model = open_model(path, **spec_options(args),
+                               **({"moe_slots": args.moe_slots, "moe_prefetch": args.moe_prefetch}
+                                  if args.moe_slots else {}))
             npu = model.load(capacity=capacity)
         except (OSError, ValueError, NotImplementedError) as e:
             sys.exit(f"artlite-bench: {name}: {e}")
