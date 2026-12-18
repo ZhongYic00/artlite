@@ -712,6 +712,7 @@ Generation:
 | `--moe-slots N` | an MoE model's experts per layer in the weights on the NPU, as [artlite-cli](cli.md#text)'s (default 0: all of them) |
 | `--moe-prefetch K` | with `--moe-slots`: K extra slots per layer for the predicted experts, as [artlite-cli](cli.md#text)'s (default 0: off) |
 | `--moe-prewarm FILE` | with `--moe-slots`: the hot experts (JSON), as [artlite-cli](cli.md#text)'s |
+| `--moe-slot-plan FILE` | per-layer slots (JSON), as [artlite-cli](cli.md#text)'s |
 | `--temp`, `--top-k`, `--top-p`, `--min-p`, `--repeat-penalty`, `--repeat-last-n`, `--presence-penalty`, `--frequency-penalty` | sampling defaults (default: the model's), as [artlite-cli](cli.md)'s |
 | `-s SEED`, `--seed` | sampling seed (default -1: random per request) |
 | `-rea on\|off\|auto`, `--reasoning` | let a model with a thinking mode think first (auto: when it has one; default off); a request's `chat_template_kwargs.enable_thinking` and the UI's toggle override it |

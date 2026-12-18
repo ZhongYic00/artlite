@@ -339,3 +339,25 @@ def test_prewarm() -> None:
     pool.done.clear()
     pool.serve(0, np.array([5, 3, 7]))
     assert pool.done == []  # (all hot: no pack)
+
+
+def test_per_layer_slots() -> None:
+    """A per-layer slot count (``image.pool_of``): each layer's LRU has its own C, the ring holds the largest layer's
+    missing experts, and the miss buffer holds the largest C's misses."""
+    E = 16
+    slabs = [SimpleNamespace(layer=L, cols=2 * E, offset=i * 2 * C * STRIDE, col_stride=STRIDE,
+                             blocks=[SimpleNamespace(tensors=(f"blk.{L}.ffn_gate_up_exps.weight",))])
+             for i, (L, C) in enumerate([(0, 4), (3, 2)])]
+    image = SimpleNamespace(pool=4, slabs=slabs, staging=2 * (E - 2), staging_at=len(slabs) * 2 * 4 * STRIDE,
+                            run_bytes=2 * STRIDE, pool_of=lambda L: {0: 4, 3: 2}[L])
+    pool = P.ExpertPool(image, GGUFFile.__new__(GGUFFile), np.zeros(0, np.uint8), BASE)
+    assert pool.layer_C == {0: 4, 3: 2} and pool.E == E and pool.ring == E - 2
+    assert pool.expert[0].shape == (4,) and pool.expert[3].shape == (2,) and pool.slot[3].shape == (E,)
+    pool.clock += 1
+    miss = np.empty((2, 2), np.int64)
+    with pytest.raises(_native.Error, match="slots"):  # (3 experts for 2 slots: the overlay refuses such a step)
+        _native.moe_pool_serve(np.array([1, 2, 3], np.int64), pool.slot[3], pool.expert[3], pool.last[3],
+                               pool.clock, miss)
+    m = _native.moe_pool_serve(np.array([1, 2], np.int64), pool.slot[3], pool.expert[3], pool.last[3],
+                               pool.clock, miss)
+    assert m == 2 and sorted(pool.expert[3].tolist()) == [1, 2]

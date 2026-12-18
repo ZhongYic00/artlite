@@ -105,7 +105,7 @@ def serve_model(args: argparse.Namespace, report: Report | None) -> None:
         opts = {"kv_k": args.kv_k, "mmproj": args.mmproj, "max_slices": args.max_slices,
                 "image_min_tokens": args.image_min_tokens, "image_max_tokens": args.image_max_tokens,
                 "moe_slots": args.moe_slots, "moe_prefetch": args.moe_prefetch, "moe_prewarm": args.moe_prewarm,
-                **spec_options(args)}
+                "moe_slot_plan": args.moe_slot_plan, **spec_options(args)}
         model = open_model(args.model, chat_template=template, **{k: v for k, v in opts.items() if v is not None})
         if args.reasoning == "on" and not model.thinks:
             log.warning("%s has no thinking mode: --reasoning on has no effect", model.name)

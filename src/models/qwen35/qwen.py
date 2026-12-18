@@ -167,8 +167,8 @@ class NpuQwen(OverlayModel):
 
     def __init__(self, gguf: GGUFFile, *, capacity: int = 4096, threads: int = 0, prefill: bool = True,
                  sizes: tuple[int, ...] | None = None, weights: WeightBuffer | None = None, drafter: str | None = "",
-                 dflash: str | None = None, readout: bool = False, sequences: int = 1, pool: int = 0,
-                 prefetch: int = 0, prewarm: str | None = None):
+                 dflash: str | None = None, readout: bool = False, sequences: int = 1,
+                 pool: int | dict[int, int] = 0, prefetch: int = 0, prewarm: str | None = None):
         """weights: the weight image's buffer, allocated ahead (``WeightBuffer``); readout: a readout model
         (``models.readouts.readout_model``): the prefill's precise variants and packed chunks (``QwenPrefill``'s
         ``precise``, ``pack``), no text generation (``generates``: its image holds no LM head); pool: an MoE model's
@@ -623,17 +623,37 @@ class Qwen(Model):
     def __init__(self, path: str, *, mmproj: str | None = None, max_slices: int | None = None,
                  image_min_tokens: int | None = None, image_max_tokens: int | None = None, spec_type: str = "auto",
                  draft_model: str | None = None, readout: bool = False, moe_slots: int = 0, moe_prefetch: int = 0,
-                 moe_prewarm: str | None = None):
+                 moe_prewarm: str | None = None, moe_slot_plan: str | None = None):
         self.gguf = open_weights(path)
         self.cfg = QwenConfig.from_gguf(self.gguf)
         self.generates = not (readout or readout_model(self.gguf.meta, self.gguf.arch))
         # (a readout model drafts nothing: its prompts only)
         if self.cfg.hc:
             self.name = "Qwen4"
-        if moe_prefetch and not moe_slots:
-            raise ValueError("--moe-prefetch runs with an expert pool (--moe-slots)")
-        if moe_prewarm and not moe_slots:
-            raise ValueError("--moe-prewarm runs with an expert pool (--moe-slots)")
+        pool_plan: dict[int, int] | int = 0
+        if moe_slot_plan:
+            if moe_slots:
+                raise ValueError("--moe-slot-plan and --moe-slots are alternatives")
+            import json
+            try:
+                with open(moe_slot_plan, encoding="utf-8") as f:
+                    plan = json.load(f)
+                pool_plan = {int(L): int(c) for L, c in plan.items()}
+            except (OSError, ValueError, TypeError, AttributeError) as e:
+                raise ValueError(f"{moe_slot_plan}: --moe-slot-plan (JSON {{layer: slots}}): {e}") from None
+            for L, c in pool_plan.items():
+                if not 0 < c < self.cfg.n_experts:
+                    raise ValueError(f"{moe_slot_plan}: layer {L}: --moe-slot-plan slots of 1 .. {self.cfg.n_experts - 1}")
+                if L not in range(self.cfg.num_hidden_layers):
+                    raise ValueError(f"{moe_slot_plan}: layer {L}: no such layer")
+            if set(pool_plan) != set(range(self.cfg.num_hidden_layers)):
+                raise ValueError(f"{moe_slot_plan}: --moe-slot-plan lists layers "
+                                 f"{sorted(set(range(self.cfg.num_hidden_layers)) - set(pool_plan))} missing")
+        pooled = bool(pool_plan or moe_slots)
+        if moe_prefetch and not pooled:
+            raise ValueError("--moe-prefetch runs with an expert pool (--moe-slots or --moe-slot-plan)")
+        if moe_prewarm and not pooled:
+            raise ValueError("--moe-prewarm runs with an expert pool (--moe-slots or --moe-slot-plan)")
         self.moe_prefetch, self.moe_prewarm = moe_prefetch, moe_prewarm
         if moe_slots and not 0 < moe_slots < self.cfg.n_experts:
             raise ValueError(f"{path}: --moe-slots of 1 .. {self.cfg.n_experts - 1} (its MoE layers' experts)"
@@ -660,7 +680,8 @@ class Qwen(Model):
                 return QwenImage(self.gguf, self.cfg, mtp=False, dflash=dflash_taps(self.dflash), sixteen=True, tails=False)
             return QwenImage(self.gguf, self.cfg, mtp=self.mtp == "", vocab=None if self.generates else READOUT_VOCAB,
                              pairs=self.generates, dflash=dflash_taps(self.dflash), eight=eight,
-                             pool=moe_slots + moe_prefetch if moe_slots else 0)
+                             pool=({L: c + moe_prefetch for L, c in pool_plan.items()} if pool_plan else
+                                   (moe_slots + moe_prefetch if moe_slots else 0)))
 
         eight = (self.mtp is not None or self.dflash is not None) and self._eight()
         image = lay_out(eight)
@@ -676,6 +697,7 @@ class Qwen(Model):
             # S 1 a few percent slower there, the head 60% fewer bytes)
             wide = lay_out(True)
             image = wide if wide.screen else image
+        self.moe_slot_plan = moe_slot_plan
         self.weights = WeightBuffer(image)
         self.tokenizer = BpeTokenizer(self.gguf, preserved=self.markers)
         self.eos_token_ids = self.cfg.eos_token_ids

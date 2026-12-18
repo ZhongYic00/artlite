@@ -593,9 +593,13 @@ class QwenOverlay(ParoSteps, ModelOverlay):
         """(every sequence's GDN objects and zero states; an image of an expert pool: its pool, its steps' cuts)"""
         super().load(threads=threads, also=also)
         if self.image.pool:
-            if self.image.pool < self.SLOTS * self.cfg.n_experts_used:  # (a step's experts, each in a slot of its own)
+            if hasattr(self.image, "pool_of"):
+                sizes = [self.image.pool_of(L) for L in self.xch]
+            else:
+                sizes = [self.image.pool]
+            if min(sizes) < self.SLOTS * self.cfg.n_experts_used:  # (a step's experts, each in a slot of its own)
                 raise ValueError(f"an expert pool of {self.SLOTS * self.cfg.n_experts_used} slots at least (a step's "
-                                 f"{self.SLOTS} tokens' experts), not {self.image.pool}")
+                                 f"{self.SLOTS} tokens' experts), not {min(sizes)}")
             self.expert_pool = ExpertPool(self.image, self.gguf, self.dev.view("W"), self.dev.address("W"))
             if self.prewarm:
                 import json

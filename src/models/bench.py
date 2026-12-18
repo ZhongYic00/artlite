@@ -120,6 +120,8 @@ def arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--moe-prewarm", metavar="FILE",
                    help="with --moe-slots: a JSON {layer: [expert ids]} (hot experts first, `moe.pool`'s "
                    "`prewarm`): the pool's slots start filled with them")
+    p.add_argument("--moe-slot-plan", metavar="FILE",
+                   help="like --moe-slots, per layer: a JSON {layer: slots} (all layers listed)")
     return p
 
 
@@ -357,7 +359,8 @@ def main(argv: list[str] | None = None) -> None:
             info, n_vocab = file_info(path)
             model = open_model(path, **spec_options(args),
                                **({"moe_slots": args.moe_slots, "moe_prefetch": args.moe_prefetch,
-                                   "moe_prewarm": args.moe_prewarm} if args.moe_slots else {}))
+                                   "moe_prewarm": args.moe_prewarm, "moe_slot_plan": args.moe_slot_plan}
+                                  if (args.moe_slots or args.moe_slot_plan) else {}))
             npu = model.load(capacity=capacity)
         except (OSError, ValueError, NotImplementedError) as e:
             sys.exit(f"artlite-bench: {name}: {e}")

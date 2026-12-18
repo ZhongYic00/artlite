@@ -80,12 +80,15 @@ class ExpertPool:
     def __init__(self, image: Any, gguf: GGUFFile, out: np.ndarray, base: int, *, threads: int = 0):
         assert image.pool > 0 and image.slabs, "an image of an expert pool"
         self.img, self.gguf, self.out, self.base = image, gguf, out, base
-        self.C, self.E = image.pool, image.slabs[0].cols // 2
+        self.E = image.slabs[0].cols // 2
         self.layers = list(dict.fromkeys(r.layer for r in image.slabs))
+        self.layer_C = {L: (image.pool_of(L) if hasattr(image, "pool_of") else image.pool) for L in self.layers}
+        self.C = max(self.layer_C.values())  # (the largest layer's slots: the shared miss buffer)
+        self.ring = max(self.E - c for c in self.layer_C.values())  # (a ring half: the most experts a visit packs)
         self.first = {L: next(r for r in image.slabs if r.layer == L) for L in self.layers}  # (a layer's slab base)
-        self.expert = {L: np.full(self.C, -1, np.int64) for L in self.layers}  # (each slot's expert, -1: empty)
+        self.expert = {L: np.full(self.layer_C[L], -1, np.int64) for L in self.layers}  # (a slot's expert, -1: empty)
         self.slot = {L: np.full(self.E, -1, np.int64) for L in self.layers}  # (each expert's slot, -1: not resident)
-        self.last = {L: np.zeros(self.C, np.int64) for L in self.layers}  # (each slot's last use: ``clock``)
+        self.last = {L: np.zeros(self.layer_C[L], np.int64) for L in self.layers}  # (a slot's last use: ``clock``)
         self.clock = 0
         self.missed = np.empty((self.C, 2), np.int64)  # (a step's misses: expert, slot)
         self.threads = threads or PACK_THREADS
@@ -164,7 +167,7 @@ class ExpertPool:
         experts = np.sort(np.asarray(experts, np.int64))  # (ascending: a layer's rows of a tensor read in file order)
         t0 = time.perf_counter()
         self.clock += 1
-        miss = np.empty((self.C, 2), np.int64)  # (a local buffer: ``serve``'s is the demand's)
+        miss = np.empty((self.layer_C[L], 2), np.int64)  # (a local buffer: ``serve``'s is the demand's)
         m = _native.moe_pool_serve(np.ascontiguousarray(experts, np.int64), self.slot[L], self.expert[L], self.last[L],
                                    self.clock, miss)
         self.prefetched += len(experts)
@@ -193,7 +196,7 @@ class ExpertPool:
                     seen.append(e)
             if not seen:
                 continue
-            n = min(len(seen), self.C)
+            n = min(len(seen), self.layer_C[L])
             self.slot[L][:] = -1
             self.expert[L][:] = -1
             self.expert[L][:n] = seen[:n]
@@ -300,7 +303,7 @@ class ExpertPool:
         at = np.empty(self.E, np.int64)
         held = np.flatnonzero(slot >= 0)
         at[held] = self.slot_at(L, 0) + 2 * slot[held] * self.stride(L)
-        at[rest] = self.img.staging_at + ((k % 2) * (self.E - self.C) + np.arange(len(rest))) * self.img.run_bytes
+        at[rest] = self.img.staging_at + ((k % 2) * self.ring + np.arange(len(rest))) * self.img.run_bytes
         v = self._pending[k] = _Visit(L=L, at=at, counts=counts, packs=[(int(e), int(at[e])) for e in (*fill, *rest)],
                                     fills=len(fill))
         self.slotted += len(fill)
@@ -329,7 +332,7 @@ class ExpertPool:
         L, at, counts = v.L, v.at, v.counts
         slot, expert, last = self.slot[L], self.expert[L], self.last[L]
         used = np.flatnonzero(counts > 0)
-        want = used[np.lexsort((slot[used] < 0, -counts[used]))][:self.C]  # (stable: equal keys keep the id order)
+        want = used[np.lexsort((slot[used] < 0, -counts[used]))][:self.layer_C[L]]  # (stable: equal keys keep the id order)
         new = want[slot[want] < 0]
         cand = np.flatnonzero(~np.isin(expert, want))  # (slots of no wanted expert: empty, then least recent)
         free = cand[np.argsort(np.where(expert[cand] >= 0, last[cand], -1), kind="stable")][:len(new)]

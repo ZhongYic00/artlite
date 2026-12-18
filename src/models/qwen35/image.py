@@ -134,7 +134,7 @@ class QwenImage(HcImage, RotatedImage, MoeImage, TileImage):
     def __init__(self, gguf: GGUFFile, cfg: QwenConfig | None = None, *, layers: list[int] | None = None,
                  vocab: int | None = None, tile_bytes: int = 0, mtp: bool = True, tails: bool = True,
                  pairs: bool = True, dflash: tuple[int, ...] | None = None, rotated: bool = False, eight: bool = False,
-                 sixteen: bool = False, pool: int = 0):
+                 sixteen: bool = False, pool: int | dict[int, int] = 0):
         """layers: the layers to lay out (default: all); vocab: LM rows (default: the padded vocabulary; tests take
         fewer: the ids below it, ``n_ids``, and with an MTP block the drafter's table besides); mtp: the MTP block's regions
         (False: the drafter head's rows alone, a DFlash2 drafter reads them and not the block); tails: a dense model's

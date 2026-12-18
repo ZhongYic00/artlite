@@ -49,6 +49,7 @@ largest test (`n_ctx` in the results). `backends` is `NPU` and `gpu_info` is the
 | `--moe-slots N` | an MoE model's experts per layer in the weights on the NPU, as [artlite-cli](cli.md#text)'s (default 0: all of them) |
 | `--moe-prefetch K` | with `--moe-slots`: K extra slots per layer for the predicted experts, as [artlite-cli](cli.md#text)'s (default 0: off) |
 | `--moe-prewarm FILE` | with `--moe-slots`: the hot experts (JSON), as [artlite-cli](cli.md#text)'s |
+| `--moe-slot-plan FILE` | per-layer slots (JSON), as [artlite-cli](cli.md#text)'s |
 
 `-p`, `-n` and `-d` take llama-bench's value lists: comma-separated values or ranges `first-last`, `first-last+step`,
 `first-last*mult` (`-p 512-8192*2`). `-n 0` or `-p 0` leaves those tests out.

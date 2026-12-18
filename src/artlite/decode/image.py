@@ -295,7 +295,7 @@ class TileImage:
 
     def __init__(self, gguf: GGUFFile, *, kc: int, payload: int, tile_bytes: int, vocab: int,
                  max_rows: dict[str, int] | None = None, column_major: bool = False, tails: frozenset[str] = frozenset(),
-                 qtails: bool = False, pool: int = 0):
+                 qtails: bool = False, pool: int | dict[int, int] = 0):
         """kc: the K chunk of a tile (columns); payload: the elements of an activation object's payload (the K groups);
         tile_bytes: the object size (0: chosen from the file's formats, ``choose_tile_bytes``); max_rows: the rows of
         a format's tile at most (default: the format's); column_major: the layout (module docstring); tails: the regions
@@ -304,7 +304,9 @@ class TileImage:
         its last chunk is a ``Region.qt`` region (one K group); pool: the experts of an MoE layer's slots (0: all of
         them; module docstring)."""
         self.gguf, self.kc, self.nsb, self.payload, self.vocab = gguf, kc, kc // 256, payload, vocab
-        self.tails, self.qtails, self.pool = tails, qtails, pool
+        self.tails, self.qtails = tails, qtails
+        self.pools = {int(k): int(v) for k, v in pool.items()} if isinstance(pool, dict) else {}
+        self.pool = max(self.pools.values(), default=0) if self.pools else int(pool)
         # (``pool``: the staging area's runs, its offset, an expert run's bytes)
         self.staging = self.staging_at = self.run_bytes = 0
         self.tile_bytes = tile_bytes or self._choose_tile_bytes()
@@ -318,6 +320,10 @@ class TileImage:
         self._views: dict[str, QTensor] = {}  # (the file's tensors as rows of another width: ``view``)
         self._chans: dict[str, np.ndarray] = {}  # (PARO linears: their K order, ``tensor``)
         self._paro_views: dict[str, int] = {}  # (PARO linears read as rows of a view: rows of the view per row)
+
+    def pool_of(self, layer: int) -> int:
+        """The expert slots in layer ``layer``'s slab regions (a per-layer ``pools`` map, or the one ``pool``)."""
+        return self.pools.get(layer, 0) if self.pools else self.pool
 
     def _paro(self, name: str) -> bool:
         """Whether the blocks read tensor ``name`` as a PARO linear (``tensor``), known without computing it."""
@@ -453,17 +459,19 @@ class TileImage:
                 end += r.nbytes
         for L in dict.fromkeys(r.layer for r in self.slabs):  # (a layer's halves: its slab regions back to back)
             rs = [r for r in self.slabs if r.layer == L]
+            C = self.pool_of(L)
             half = sum(r.col_bytes for r in rs)
             off = end
             for r in rs:
-                assert r.cols == rs[0].cols and not (self.pool and r.data), (r.name, self.pool)
+                assert r.cols == rs[0].cols and not (C and r.data), (r.name, C)
                 r.offset, r.col_stride = off, half
                 off += r.col_bytes
-            assert self.pool <= rs[0].cols // 2, (self.pool, rs[0].cols)
-            end += (2 * self.pool or rs[0].cols) * half
+            assert C <= rs[0].cols // 2, (C, rs[0].cols)
+            end += (2 * C or rs[0].cols) * half
             self.run_bytes = max(self.run_bytes, 2 * half)
         if self.pool and self.slabs:  # (the staging area: two layers' experts that their slots do not hold)
-            self.staging_at, self.staging = end, 2 * (self.slabs[0].cols // 2 - self.pool)
+            missing = max((r.cols // 2 - self.pool_of(r.layer) for r in self.slabs), default=0)
+            self.staging_at, self.staging = end, 2 * missing
             end += self.staging * self.run_bytes
         self.nbytes = -(-(end + PAD) // 4096) * 4096
         self._index = {(r.layer, r.name): r for r in self.regions + self.slabs}
