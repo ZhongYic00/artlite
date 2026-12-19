@@ -110,7 +110,7 @@ int64_t pool_cut_les(uint32_t* words, const int64_t* probe, size_t n_probe, cons
                      const uint32_t* empty_tpl, int64_t max_items, int64_t task2_at, int64_t a_chain, int64_t per,
                      int64_t a_packet_bits, const int64_t* bd_ids, int64_t n_bd, int64_t bd_use_next, int64_t bd_valid,
                      int64_t bd_w4, int64_t bd_w5, uint32_t rel_ch, uint32_t ctl_push, uint32_t ctl_done,
-                     uint32_t ctl_lkcp, double timeout_s) {
+                     uint32_t ctl_lkcp, double timeout_s, double* times) {
   // The LES routing cut (``moe.pool.Cuts.cut_les``): the routing's packets awaited (the probe words of ``words``), the
   // routed experts served (the misses in ``miss``, their slots made resident by the caller's pack), the column's items
   // split into the resident and the missing pass: each pass's metadata (the resident over the routing's at ``em_at``,
@@ -131,6 +131,8 @@ int64_t pool_cut_les(uint32_t* words, const int64_t* probe, size_t n_probe, cons
                               probe[i]));
   }
   std::atomic_signal_fence(std::memory_order_seq_cst);
+  const auto t_poll = std::chrono::steady_clock::now();
+  if (times) times[0] = std::chrono::duration<double>(t_poll - t0).count();
   // (the routing's metadata in DDR: its cache lines dropped before the read, as the Python side's fetch did)
   for (size_t c = 0; c < n_cols; c++)
     for (int64_t w = 0; w < meta_w; w += 16) _mm_clflush(words + em_at[c] + w);
@@ -224,6 +226,7 @@ int64_t pool_cut_les(uint32_t* words, const int64_t* probe, size_t n_probe, cons
     }
   }
   _mm_mfence();
+  if (times) times[1] = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_poll).count();
   return mcount;
 }
 

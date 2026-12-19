@@ -691,3 +691,75 @@ def test_cuts_les_all_resident() -> None:
     assert sorted(pool.done) == [] and pool.misses == 0
     cuts.cut(1)
     assert pool.done == []
+
+
+def test_cuts_les_async_pack_waits() -> None:
+    """LES async: the routing cut submits the misses' pack (the shared buffer copied: the next cut's serve overwrites
+    it), the pack cut waits for it (the missing pass is dispatched after: the run's output is then deterministic). A
+    fake executor runs the job only at the future's ``result()``: nothing is packed at the routing cut, everything at
+    the pack cut."""
+    E, C = 16, 16
+    pool = Recorded(C=C, E=E, layers=(0,))
+    slots = 4
+    from artlite.decode import protocol as M
+    from artlite.moe import steps
+
+    pitch = steps.cp_bytes(slots) + 4352
+    cp = {0: 4096}
+    les = {0: cp[0] + COLS * pitch}
+    act = np.zeros(les[0] + COLS * 4352 + 1024, np.uint8)
+    dev = SimpleNamespace(act=act)
+    dev.view = lambda name: act
+    dev.flush_lines = lambda name, offs: None
+    dev.fetch = lambda name, *a: None
+    cuts = P.Cuts(pool, dev, cp, pitch, slots, les=les)
+    cuts._les_async = True  # (the sidecar path's: forced here; the fake executor below is the worker)
+
+    from collections.abc import Callable
+
+    class Fut:
+        def __init__(self, fn: Callable[[], object]) -> None:
+            self.fn, self.ran, self.val = fn, False, None
+
+        def result(self):
+            if not self.ran:
+                self.val = self.fn()
+                self.ran = True
+            return self.val
+
+    class Deferred:
+        """An executor whose job runs in ``result()`` (never at ``submit``)."""
+
+        def __init__(self) -> None:
+            self.jobs = []
+
+        def submit(self, fn: Callable[[], object]) -> Fut:
+            fut = Fut(fn)
+            self.jobs.append(fut)
+            return fut
+
+    cuts._pack_exec = Deferred()
+    words = act.view(np.uint32)
+    pbm, ia = steps.MR.rbuf_meta(slots), steps.MR.item_at(slots)
+    mw = steps.MR.les_meta_words(slots)
+    items = [[(0, 0, 1)] for _ in range(COLS)]  # (expert 0: the miss; serve puts it into a slot)
+    cuts.begin()
+    for c in range(COLS):
+        a = (cp[0] + c * pitch + 4 * pbm) // 4
+        m = np.zeros(mw, np.int32)
+        m[0], m[1], m[24] = 1 << 5 | 1 << 21, C, 1
+        m[M.M_RTGU], m[M.M_RTDN] = 3, 2
+        m[ia] = 0 | 1 << 9
+        m[M.M_NT] = 2 * 5
+        words[a:a + mw] = m
+        pk = MR.packet_words(items[c], base=BASE, stride=STRIDE, a_packet=3, slots=slots)
+        words[(cp[0] + c * pitch) // 4:(cp[0] + c * pitch) // 4 + pk.size] = pk
+    cuts.cut(0)  # (the routing cut: the miss submitted, not packed)
+    assert pool.done == [] and len(cuts._pack_exec.jobs) == 1 and cuts._pack_fut is not None
+    assert cuts.les_m[0] == 1
+    pool.missed[:] = -1  # (the next likely cut's serve would overwrite the shared buffer; ours was copied)
+    cuts.cut(1)  # (the pack cut: the job run and waited for before returning)
+    assert cuts._pack_fut is None and cuts._pack_exec.jobs[0].ran
+    slot = int(pool.slot[0][0])
+    assert pool.done == [(0, [(0, pool.slot_at(0, slot))])]
+    assert pool.misses == 1 and pool.uses == 1

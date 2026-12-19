@@ -222,6 +222,13 @@ PLAN_SINK = _declare(
     "(set with ``ARTLITE_PLANNING``)", _text(""))
 
 # Runtime
+LES_TRACE = _declare(
+    "LES_TRACE", "path", "", "the LES decode's phase trace: a JSONL file (one event a line: t perf_counter, e the event: "
+    "step_begin, cut_begin/cut_end, routing (poll_s/work_s of the native split), pack_submit/pack_done, pack_wait, "
+    "dispatch, final_wait_begin/end); empty: no trace", _text(""))
+LES_SERIAL = _declare(
+    "LES_SERIAL", "flag", OFF, "diagnosis only: the LES decode's parts waited for one by one (``dispatch_wait`` after "
+    "each: the trace's ``part_wait`` events name each part's own NPU time; not for timing)", _on_when_one)
 VERIFY_TXN = _declare(
     "VERIFY_TXN", "flag", OFF, "check every host-built transaction where it is built or loaded (``txn.verify``: "
     "AxQoS 0, valid BDs, token controllers, the shim channels' queues; the tests turn it on)", _on_when_one)

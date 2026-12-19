@@ -50,6 +50,6 @@ int64_t pool_cut_les(uint32_t* words, const int64_t* probe, size_t n_probe, cons
                      const uint32_t* empty_tpl, int64_t max_items, int64_t task2_at, int64_t a_chain, int64_t per,
                      int64_t a_packet_bits, const int64_t* bd_ids, int64_t n_bd, int64_t bd_use_next, int64_t bd_valid,
                      int64_t bd_w4, int64_t bd_w5, uint32_t rel_ch, uint32_t ctl_push, uint32_t ctl_done,
-                     uint32_t ctl_lkcp, double timeout_s);
+                     uint32_t ctl_lkcp, double timeout_s, double* times);
 
 }  // namespace artlite

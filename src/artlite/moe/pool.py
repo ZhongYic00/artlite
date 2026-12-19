@@ -51,7 +51,7 @@ from typing import Any
 import numpy as np
 from ml_dtypes import bfloat16
 
-from .. import _native, portable, txn
+from .. import _native, portable, settings, txn
 from ..decode.image import _pack_tiles
 from ..decode.protocol import M_FLAGS, M_LES, M_NITEM, M_NT, M_NTH, XB, packed_slots
 from ..gguf_model import GGUFFile, _hint
@@ -648,6 +648,14 @@ class Cuts:
         self.pool, self.dev = pool, dev
         self._slots = slots
         self.les = les  # (LES: per MoE layer its column 0's LES region in ACT, XB bytes a column; None: off)
+        # (LES async: the sidecar path packs the missing pass on its own thread, submitted at the routing cut and waited
+        # for at the next cut (before the missing pass is dispatched); the GGUF mapping path packs synchronously)
+        self._les_async = les is not None and getattr(pool, "sidecar_reader", None) is not None
+        self._pack_exec: ThreadPoolExecutor | None = None
+        self._pack_fut: Future | None = None  # (the routing cut's job: waited at the pack cut)
+        self._les_trace = settings.LES_TRACE.get()
+        self._les_diag = bool(self._les_trace)
+        self._les_file: Any = None  # (the trace's open file: opened at the first event)
         self._a_chain = a_chain  # (the columns whose chains take the first column's A stream: the design's a_chain)
         self._a_packet = a_packet  # (the A stream's packet id where packet-switched: the design's PACKET.get("A"))
         self.moe_in = moe_in or {}
@@ -709,6 +717,9 @@ class Cuts:
         DDR."""
         self._drain()
         self.pool.settle()
+        if self._pack_fut is not None:  # (a routing cut's job left: the step ended at its last cut anyway)
+            self._pack_fut.result()
+            self._pack_fut = None
         self.words[self.zero] = 0
         self.dev.flush_lines("ACT", self.zero * 4)
         if self.prefetch > 0 and self.tokens and self.layers and self._l0_lut:
@@ -801,6 +812,7 @@ class Cuts:
         les_at = self.les_pk[L].ravel().astype(np.int64)  # (word of the column's LES region)
         pk_at = self.at[L].ravel().astype(np.int64)  # (word of the column's packets)
         a_pkt = self._a_packet
+        times = np.zeros(2, np.float64)
         try:
             mctr, nexp = _native.moe_pool_cut_les(self.words, self.probe[L], em_at, les_at, pk_at, self.base[L],
                                             pool.stride(L), pool.slot[L], pool.expert[L], pool.last[L], clock,
@@ -812,7 +824,7 @@ class Cuts:
                                             txn.BD_USE_NEXT, txn.BD_VALID, txn.BD_BURST_512B, txn.BD_AXCACHE,
                                             txn.shim_lock_bits(release=(MR.LOCK_CH, 1)),
                                             MR._ctl(txn.QUEUE[txn.MM2S][0], 1), MR._ctl(txn.SHIM_LOCK0 + 16 * MR.LOCK_DONE, 1),
-                                            MR._ctl(txn.SHIM_LOCK0 + 16 * MR.LOCK_CP, 1), POLL_S)
+                                            MR._ctl(txn.SHIM_LOCK0 + 16 * MR.LOCK_CP, 1), POLL_S, times)
         except _native.Error as e:  # (never pushed: an address outside the image would fault or hang the dispatch)
             raise RuntimeError(f"layer {L}: {e}") from None
         pool.count(L, int(nexp), int(mctr))
@@ -834,6 +846,21 @@ class Cuts:
             lines += [np.arange(x * 4, (x + nn) * 4, 64) for x, nn in
                       ((a, meta_w), (la, MR.tpl_at(S)), (pa, tpl.size), (la + pk_word, tpl.size))]
         self.dev.flush_lines("ACT", np.concatenate(lines))
+        self._les_event("routing", layer=L, poll_s=float(times[0]), work_s=float(times[1]), m=int(mctr), n=int(nexp))
+        if mctr and self._les_async:
+            # (the missing pass's packs from the routing cut on: the misses copied, the next cut's serve overwrites the
+            # shared buffer; on the pack executor, not the lookahead prefetch's worker)
+            if self._pack_exec is None:
+                self._pack_exec = ThreadPoolExecutor(1, thread_name_prefix="les-pack")
+            misses = pool.missed[:int(mctr)].copy()
+
+            def job(L: int = L, misses: np.ndarray = misses) -> None:
+                t0 = time.perf_counter()
+                self.pool.demand_pack(L, misses)
+                self._les_event("pack_done", layer=L, s=time.perf_counter() - t0)
+
+            self._pack_fut = self._pack_exec.submit(job)
+            self._les_event("pack_submit", layer=L, m=int(mctr))
         # (the counters' rest: the serve/bookkeeping as ``cut``)
         used = pool.expert[L][pool.last[L] == clock]
         if self.layers and L == self.layers[0] and self.tokens:
@@ -863,9 +890,39 @@ class Cuts:
         their slots while the NPU runs the resident pass; the file's pages given back at the next cut; the step's
         counters (``pool.served``' without the slots' changes)."""
         self._events.append(("pack", L))
+        fut, self._pack_fut = self._pack_fut, None
         m = self.les_m.pop(L, 0)
+        if fut is not None:  # (the async job of the routing cut: waited for before the missing pass is dispatched)
+            t0 = time.perf_counter()
+            fut.result()
+            self._les_event("pack_wait", layer=L, s=time.perf_counter() - t0)
+            return
         if m:
+            t0 = time.perf_counter()
             self.pool.demand_pack(L, self.pool.missed[:m])
+            self._les_event("pack_sync", layer=L, s=time.perf_counter() - t0, m=int(m))
+
+    def _les_event(self, event: str, **fields: Any) -> None:
+        """One line of the LES phase trace (``ARTLITE_LES_TRACE``: a JSONL file; t = perf_counter)."""
+        if not self._les_diag:
+            return
+        rec = {"t": time.perf_counter(), "e": event}
+        rec.update(fields)
+        if self._les_file is None:
+            self._les_file = open(self._les_trace, "a", encoding="utf-8", buffering=65536)  # noqa: SIM115 (kept open)  
+        self._les_file.write(json.dumps(rec, default=float) + "\n")
+
+    def close(self) -> None:
+        """The LES pack executor and the trace file given back (the overlay's close)."""
+        if self._pack_fut is not None:
+            self._pack_fut.result()
+            self._pack_fut = None
+        if self._pack_exec is not None:
+            self._pack_exec.shutdown(wait=True)
+            self._pack_exec = None
+        if self._les_file is not None:
+            self._les_file.close()
+            self._les_file = None
 
     def _wait(self, L: int) -> None:
         """Wait for the prefetch job of layer L (another layer's runs on meanwhile)."""

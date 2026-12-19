@@ -146,13 +146,14 @@ void bind_moe(nb::module_& m) {
               int64_t les_pk_word, int64_t max_items, int64_t task2_at, int64_t a_chain, int64_t per,
               int64_t a_packet_bits, Array<const int64_t> bd_ids, int64_t bd_use_next, int64_t bd_valid,
               int64_t bd_w4, int64_t bd_w5, uint32_t rel_ch, uint32_t ctl_push, uint32_t ctl_done, uint32_t ctl_lkcp,
-              double timeout_s) {
+              double timeout_s, Array<double> times) {
         const artlite::PoolSlots s = slots(slot, expert, last, miss);
         const int64_t n = int64_t(words.shape(0));
         const int64_t ncol = em_at.shape(0);
         const auto outside = [n](const auto& a, int64_t past) {
           return std::any_of(a.data(), a.data() + a.shape(0), [&](int64_t i) { return i < 0 || i + past >= n; });
         };
+        const bool timed = times.shape(0) >= 2;
         if (stride <= 0 || les_at.shape(0) != ncol || pk_at.shape(0) != ncol || outside(probe, 0) ||
             outside(em_at, meta_w) || outside(les_at, les_pk_word) || outside(pk_at, 0) || tpl.shape(0) < 66 ||
             empty_tpl.shape(0) < 66 || bd_ids.shape(0) < 5)
@@ -165,7 +166,8 @@ void bind_moe(nb::module_& m) {
                                                 les_word, les_flag, tpl_at, tpl.shape(0), les_pk_word, tpl.data(),
                                                 empty_tpl.data(), max_items, task2_at, a_chain, per, a_packet_bits,
                                                 bd_ids.data(), int64_t(bd_ids.shape(0)), bd_use_next, bd_valid, bd_w4,
-                                                bd_w5, rel_ch, ctl_push, ctl_done, ctl_lkcp, timeout_s);
+                                                bd_w5, rel_ch, ctl_push, ctl_done, ctl_lkcp, timeout_s,
+                                                timed ? times.data() : nullptr);
         return std::make_pair(m, counts[0]);
       },
       "words"_a.noconvert(), "probe"_a, "em_at"_a, "les_at"_a, "pk_at"_a, "base"_a, "stride"_a, "slot"_a.noconvert(),
@@ -173,7 +175,7 @@ void bind_moe(nb::module_& m) {
       "item_words"_a, "n_items"_a, "m_flags"_a, "m_nitem"_a, "m_nt"_a, "m_nth"_a, "les_word"_a, "les_flag"_a,
       "tpl_at"_a, "tpl"_a, "empty_tpl"_a, "les_pk_word"_a, "max_items"_a, "task2_at"_a, "a_chain"_a, "per"_a,
       "a_packet_bits"_a, "bd_ids"_a, "bd_use_next"_a, "bd_valid"_a, "bd_w4"_a, "bd_w5"_a, "rel_ch"_a,
-      "ctl_push"_a, "ctl_done"_a, "ctl_lkcp"_a, "timeout_s"_a,
+      "ctl_push"_a, "ctl_done"_a, "ctl_lkcp"_a, "timeout_s"_a, "times"_a,
       "A decode step's LES routing cut (artlite::pool_cut_les): the routing's packets awaited in words, the routed "
       "experts served at clock, the items split into the resident (over the routing's metadata) and the missing pass "
       "(its own region: les_at, its packets les_pk_word words on) with their packets from the templates. Returns "
