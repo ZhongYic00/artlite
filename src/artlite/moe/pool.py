@@ -682,10 +682,21 @@ class Cuts:
                 self._pf_paused = False
         used = pool.expert[L][pool.last[L] == clock]  # (the experts this cut served: the slots at its clock)
         if self.layers and L == self.layers[0] and self.tokens:
-            for tok in self.tokens:
+            # (MobiInfer L0 LUT: token -> the token's L0 top-8 experts from its router logits, not the union of slots)
+            l0 = None
+            try:
+                w0, x0 = self._weight(L), self._read_x(L)
+                if w0 is not None and x0 is not None and x0.shape[0] == len(self.tokens):
+                    k0 = min(8, w0.shape[0])
+                    part = np.argpartition(-(x0 @ w0.T), k0 - 1, axis=1)[:, :k0]
+                    l0 = part
+            except (AttributeError, KeyError, ValueError, TypeError):
+                l0 = None
+            for i, tok in enumerate(self.tokens):
                 if len(self._l0_lut) >= 4096 and tok not in self._l0_lut:
                     self._l0_lut.pop(next(iter(self._l0_lut)), None)
-                self._l0_lut[tok] = np.asarray(used, np.int64).copy()
+                self._l0_lut[tok] = (np.asarray(l0[i], np.int64).copy() if l0 is not None
+                                     else np.asarray(used, np.int64).copy())
         if (packed := pool._pf_packed.pop(L, None)) is not None and packed:
             pool.prefetch_hits += len(packed & {int(e) for e in used})
         if (pred := self._predicted_ids.pop(L, None)) is not None and pred.size:
