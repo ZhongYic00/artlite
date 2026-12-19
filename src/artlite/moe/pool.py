@@ -637,7 +637,7 @@ class Cuts:
         self._predicted_ids: dict[int, np.ndarray] = {}
         self._pred_z: dict[int, np.ndarray] = {}  # (raw predicted router logits of the last lookahead per layer)
         self.tokens: list[int] = []  # (the current step's tokens, from OverlayModel.steps: the L0 LUT key)
-        self._l0_lut: dict[int, np.ndarray] = {}  # (token id -> the L0 experts it used: MobiInfer's 4096-entry LUT)
+        self._l0_lut: dict[int, tuple[int, np.ndarray]] = {}  # (direct-mapped 4096-entry token->L0 top8 LUT: (tag, experts))
         self._l0_layer: int | None = None
         self._residual: dict[int, np.ndarray] = {}  # (z_true - z_pred of the previous step; MobiInfer momentum)
         self._jobs: dict[int, Future] = {}
@@ -668,8 +668,12 @@ class Cuts:
         self.dev.flush_lines("ACT", self.zero * 4)
         if self.prefetch > 0 and self.tokens and self.layers and self._l0_lut:
             L0 = self.layers[0]
-            ids = np.unique(np.concatenate([self._l0_lut[t] for t in self.tokens if t in self._l0_lut])) \
-                if any(t in self._l0_lut for t in self.tokens) else np.empty(0, np.int64)
+            hits = []
+            for t in self.tokens:
+                e = self._l0_lut.get(((int(t) * 2654435761) & 0xFFFFFFFF) >> 20 & 4095)
+                if e is not None and e[0] == int(t):
+                    hits.append(e[1])
+            ids = np.unique(np.concatenate(hits)) if hits else np.empty(0, np.int64)
             if ids.size:
                 self._predicted_ids[L0] = ids.astype(np.int64)
                 if L0 not in self._jobs:
@@ -711,9 +715,8 @@ class Cuts:
             except (AttributeError, KeyError, ValueError, TypeError):
                 l0 = None
             for i, tok in enumerate(self.tokens):
-                if len(self._l0_lut) >= 4096 and tok not in self._l0_lut:
-                    self._l0_lut.pop(next(iter(self._l0_lut)), None)
-                self._l0_lut[tok] = (np.asarray(l0[i], np.int64).copy() if l0 is not None
+                idx = ((int(tok) * 2654435761) & 0xFFFFFFFF) >> 20 & 4095
+                self._l0_lut[idx] = (int(tok), np.asarray(l0[i], np.int64).copy() if l0 is not None
                                      else np.asarray(used, np.int64).copy())
         if (packed := pool._pf_packed.pop(L, None)) is not None and packed:
             pool.prefetch_hits += len(packed & {int(e) for e in used})
