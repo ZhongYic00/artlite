@@ -160,6 +160,9 @@ def arg_parser() -> argparse.ArgumentParser:
                    "it, so a large sidecar does not fill the page cache")
     p.add_argument("--moe-sidecar-nocrc", action="store_true",
                    help="with --moe-sidecar: skip the per-entry CRC32 (trust a sidecar verified offline; faster)")
+    p.add_argument("--moe-les", action="store_true",
+                   help="with an expert pool: lookahead expert scheduling (two passes: the resident experts on the NPU "
+                        "while the misses pack; a design of 8 slots)")
     vis = p.add_argument_group("images in the prompt (Qwen3.5 / 3.6 / 3.8, MiniCPM-V 4.7, LFM3-VL)")
     vis.add_argument("--mmproj", type=model_path, help="the vision or speech encoder's GGUF file (mmproj-*.gguf), or a checkpoint directory (its vision tower)")
     vis.add_argument("--image", action="append", default=[],
@@ -472,6 +475,7 @@ def main(argv: list[str] | None = None) -> None:
                "moe_io_threads": args.moe_io_threads, "moe_willneed": args.moe_willneed,
                "moe_sidecar": args.moe_sidecar, "moe_direct": args.moe_direct,
                "moe_sidecar_drop": args.moe_sidecar_drop, "moe_sidecar_nocrc": args.moe_sidecar_nocrc,
+               "moe_les": args.moe_les,
                **spec_options(args)}
     options = {k: v for k, v in options.items() if v is not None}  # (``open_model``'s)
     variables = {k: v for k, v in args.chat_template_kwargs.items() if k not in TEMPLATE_RESERVED} | \

@@ -171,7 +171,7 @@ class NpuQwen(OverlayModel):
                  pool: int | dict[int, int] = 0, prefetch: int = 0, prewarm: str | None = None,
                  route_trace: str | None = None, io_threads: int = 0, willneed: bool = False,
                  sidecar: str | None = None, direct: bool = False, sidecar_drop: bool = False,
-                 sidecar_nocrc: bool = False):
+                 sidecar_nocrc: bool = False, les: bool = False):
         """weights: the weight image's buffer, allocated ahead (``WeightBuffer``); readout: a readout model
         (``models.readouts.readout_model``): the prefill's precise variants and packed chunks (``QwenPrefill``'s
         ``precise``, ``pack``), no text generation (``generates``: its image holds no LM head); pool: an MoE model's
@@ -204,7 +204,7 @@ class NpuQwen(OverlayModel):
                                    slots=16 if sixteen else 8 if dflash and cfg.moe else None, prefetch=prefetch,
                                    prewarm=prewarm, route_trace=route_trace, io_threads=io_threads,
                                    willneed=willneed, sidecar=sidecar, direct=direct, sidecar_drop=sidecar_drop,
-                                   sidecar_nocrc=sidecar_nocrc)
+                                   sidecar_nocrc=sidecar_nocrc, les=les)
         self.cfg = self.overlay.cfg
         self.engram = Engram(gguf, cfg.engram) if cfg.engram is not None else None
         self.causal = self.cfg.causal
@@ -631,7 +631,7 @@ class Qwen(Model):
                  moe_prewarm: str | None = None, moe_slot_plan: str | None = None,
                  moe_route_trace: str | None = None, moe_io_threads: int = 0, moe_willneed: bool = False,
                  moe_sidecar: str | None = None, moe_direct: bool = False, moe_sidecar_drop: bool = False,
-                 moe_sidecar_nocrc: bool = False):
+                 moe_sidecar_nocrc: bool = False, moe_les: bool = False):
         self.gguf = open_weights(path)
         self.cfg = QwenConfig.from_gguf(self.gguf)
         self.generates = not (readout or readout_model(self.gguf.meta, self.gguf.arch))
@@ -674,6 +674,8 @@ class Qwen(Model):
             raise ValueError("--moe-direct runs with --moe-sidecar (the sidecar's entries read with O_DIRECT)")
         if moe_sidecar_drop and not moe_sidecar:
             raise ValueError("--moe-sidecar-drop runs with --moe-sidecar")
+        if moe_les and not pooled:
+            raise ValueError("--moe-les runs with an expert pool (--moe-slots or --moe-slot-plan)")
         self.moe_prefetch, self.moe_prewarm = moe_prefetch, moe_prewarm
         self.moe_route_trace = moe_route_trace
         self.moe_io_threads = moe_io_threads
@@ -682,6 +684,7 @@ class Qwen(Model):
         self.moe_direct = moe_direct
         self.moe_sidecar_drop = moe_sidecar_drop
         self.moe_sidecar_nocrc = moe_sidecar_nocrc
+        self.moe_les = moe_les
         if moe_slots and not 0 < moe_slots < self.cfg.n_experts:
             raise ValueError(f"{path}: --moe-slots of 1 .. {self.cfg.n_experts - 1} (its MoE layers' experts)"
                              if self.cfg.n_experts else f"{path}: --moe-slots is an MoE model's (no experts)")
@@ -797,7 +800,8 @@ class Qwen(Model):
                                 prewarm=self.moe_prewarm, route_trace=self.moe_route_trace,
                                 io_threads=self.moe_io_threads, willneed=self.moe_willneed,
                                 sidecar=self.moe_sidecar, direct=self.moe_direct,
-                                sidecar_drop=self.moe_sidecar_drop, sidecar_nocrc=self.moe_sidecar_nocrc)
+                                sidecar_drop=self.moe_sidecar_drop, sidecar_nocrc=self.moe_sidecar_nocrc,
+                                les=self.moe_les)
             return self._npu
         if self.weights.image.pool:
             raise ValueError("--moe-slots runs one sequence (artlite-server -np 1)")

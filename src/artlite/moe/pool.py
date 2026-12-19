@@ -51,9 +51,9 @@ from typing import Any
 import numpy as np
 from ml_dtypes import bfloat16
 
-from .. import _native, portable
+from .. import _native, portable, txn
 from ..decode.image import _pack_tiles
-from ..decode.protocol import packed_slots
+from ..decode.protocol import M_FLAGS, M_LES, M_NITEM, M_NT, M_NTH, XB, packed_slots
 from ..gguf_model import GGUFFile, _hint
 from ..operators.design import COLS
 from . import route as MR
@@ -414,15 +414,22 @@ class ExpertPool:
         self.served(L, len(experts), m)
         return self.slot[L][experts]
 
-    def served(self, L: int, n: int, m: int) -> None:
+    def count(self, L: int, n: int, m: int) -> None:
         """A step's n experts of layer L served, m of them missed (``missed``' first m (expert, slot) pairs): their
-        packs in ``threads`` threads, the file's pages given back at the next ``release`` (``Cuts``': while the NPU
-        runs)."""
+        counters (``served``' without the packs: the LES decode's cut that splits a layer's experts packs its misses
+        in the next cut, ``Cuts.cut``)."""
         self.uses += n
         self.layer_uses[L] += n
         if m:
             self.misses += m
             self.layer_misses[L] += m
+
+    def served(self, L: int, n: int, m: int) -> None:
+        """A step's n experts of layer L served, m of them missed (``missed``' first m (expert, slot) pairs): their
+        packs in ``threads`` threads, the file's pages given back at the next ``release`` (``Cuts``': while the NPU
+        runs)."""
+        self.count(L, n, m)
+        if m:
             with self._demand_cond:
                 self._demand_active += 1
                 self._demand_cond.notify_all()
@@ -433,6 +440,21 @@ class ExpertPool:
                 with self._demand_cond:
                     self._demand_active -= 1
                     self._demand_cond.notify_all()
+
+    def demand_pack(self, L: int, misses: np.ndarray) -> None:
+        """Pack the (expert, slot) pairs of a LES layer's misses (``Cuts``' cut after the resident pass, while the NPU
+        computes the resident experts), the file's pages given back at the next ``release``."""
+        if not len(misses):
+            return
+        with self._demand_cond:
+            self._demand_active += 1
+            self._demand_cond.notify_all()
+        try:
+            self.decode_s += self.pack(L, [(int(e), self.slot_at(L, int(f))) for e, f in misses], release=False)
+        finally:
+            with self._demand_cond:
+                self._demand_active -= 1
+                self._demand_cond.notify_all()
 
     # ------------------------------------------------------------------
     # The prefill: a chunk's experts through the ring
@@ -621,9 +643,13 @@ class Cuts:
 
     def __init__(self, pool: ExpertPool, dev: Any, cp: dict[int, int], pitch: int, slots: int, *,
                  moe_in: dict[int, tuple[int, int]] | None = None, packed: bool = False, prefetch: int = 0,
-                 horizon: int = 1, trace: str | None = None, willneed: bool = False):
+                 horizon: int = 1, trace: str | None = None, willneed: bool = False,
+                 les: dict[int, int] | None = None, a_chain: int = 1, a_packet: int | None = None):
         self.pool, self.dev = pool, dev
         self._slots = slots
+        self.les = les  # (LES: per MoE layer its column 0's LES region in ACT, XB bytes a column; None: off)
+        self._a_chain = a_chain  # (the columns whose chains take the first column's A stream: the design's a_chain)
+        self._a_packet = a_packet  # (the A stream's packet id where packet-switched: the design's PACKET.get("A"))
         self.moe_in = moe_in or {}
         self.packed = packed
         self.prefetch = prefetch
@@ -652,12 +678,31 @@ class Cuts:
         probe = sorted({next(h for h in heads if h // 16 == ln) for ln in {h // 16 for h in heads}})
         assert all(cp[L] % 64 == 0 for L in cp) and pitch % 64 == 0 and len(probe) == -(-n // 16), probe
         col = np.arange(COLS, dtype=np.int64) * pitch
-        self.at = {L: (cp[L] + col)[:, None] // 4 for L in self.layers}  # (word index of each column's first word)
+        self.at = {L: ((cp[L] + col) // 4).reshape(COLS, 1) for L in self.layers}  # (word index of each column's first word)
         self.probe = {L: (self.at[L] + np.array(probe)).ravel() for L in self.layers}
         bd = np.array([b + 12 * i for b in task for i in range(MR.MAX_ITEMS)], np.int64)  # (each BD's first word)
         self.len_w = {L: (self.at[L] + bd + 2).ravel() for L in self.layers}  # (each column's BDs' length words)
         self.zero = np.concatenate([self.probe[L] for L in self.layers])
         self.base = {L: pool.base + pool.first[L].offset for L in self.layers}  # (device address of slot 0)
+        # (LES: the routing objects' metadata's first word: per layer the expert object's metadata in the column's
+        # routing objects (cp + c * pitch + 4 * rbuf_meta), the items at item_at, the templates at tpl_at; the missing
+        # pass's region: the column's les at c * XB)
+        self.les_at: dict[int, np.ndarray] = {}
+        self.les_pk: dict[int, np.ndarray] = {}
+        self.les_miss: dict[int, int] = {}  # (the LES layer whose cut packs its misses next: the routing cut set it)
+        self.les_m: dict[int, int] = {}  # (its misses' count: ``pool.missed``' first m pairs)
+        self._events: list[tuple[str, int]] = []  # (the cuts' kinds, for tests: ("cut", L) / ("routing", L) / ("pack", L) / ("local", L))
+        # (LES: the per-half A objects of a layer's expert: the gate / up and down tiles a half has)
+        self.les_per: dict[int, int] = {}
+        if les is not None:
+            fmt = np.int64
+            colb = np.arange(COLS, dtype=fmt)
+            for L in self.layers:
+                gu, dn = pool.img.region(L, "exp_gu"), pool.img.region(L, "exp_down")
+                hr = int((L, "exp_rot") in pool.img._index)
+                self.les_per[L] = gu.n_rt * gu.n_kc + hr + dn.n_rt * dn.n_kc
+                self.les_at[L] = (cp[L] + colb * pitch + 4 * MR.rbuf_meta(slots)) // 4  # (word of metadata block 0)
+                self.les_pk[L] = (les[L] + colb * XB) // 4  # (word of the column's LES region)
 
     def begin(self) -> None:
         """Before a step: the prefill's last jobs done (``ExpertPool.settle``), every layer's probe words zeroed in
@@ -681,7 +726,16 @@ class Cuts:
 
     def cut(self, k: int) -> None:
         """At cut k: layer ``layers[k]``'s packets once in DDR (polled), their experts resident, their addresses
-        rewritten (and flushed)."""
+        rewritten (and flushed). LES: cuts come in pairs per layer: the routing cut (``cut_les(L)``) and then the pack
+        cut (``pack_les(L)``, the layer's misses packed while the NPU runs the resident pass)."""
+        if self.les is not None:
+            layer, kind = divmod(k, 2)
+            if kind == 0:
+                self.cut_les(self.layers[layer], k)
+            else:
+                self.pack_les(self.layers[layer])
+            return
+        self._events.append(("cut", self.layers[k]))
         L, pool = self.layers[k], self.pool
         self._wait(L)
         pool.release()  # (the last cut's packs: the NPU runs the layer meanwhile)
@@ -727,6 +781,91 @@ class Cuts:
             with open(self._trace_path, "a", encoding="utf-8") as f:
                 f.write(json.dumps({"layer": L, "experts": [used.tolist()]}) + "\n")
         self._start_prefetch(k)
+
+    def cut_les(self, L: int, k: int) -> None:
+        """The LES routing cut of layer L (cut 2 k): the routing's control packets and metadata awaited in DDR (the
+        probe words; ``_native.moe_pool_cut_les``): the routed experts served (the misses' slots allocated, nothing
+        packed yet), the items split into the resident and the missing pass, both passes' metadata and control packets
+        written (the resident pass's over the routing's objects, the missing pass's into the layer's LES region), the
+        lines flushed. The misses are packed at the next cut (``pack_les``: while the NPU runs the resident pass)."""
+        pool, S = self.pool, self._slots
+        assert self.les is not None, "LES: the LES regions"
+        self._events.append(("routing", L))
+        self._wait(L)
+        pool.release()  # (the last layer's packs: the NPU runs the layer meanwhile)
+        pool.clock += 1
+        clock = pool.clock
+        mi, item_w, meta_w = MR.max_items(S), MR.item_words(S), MR.les_meta_words(S)
+        tpl, empty = MR.les_templates(S)
+        em_at = (self.at[L] + MR.rbuf_meta(S)).ravel().astype(np.int64)
+        les_at = self.les_pk[L].ravel().astype(np.int64)  # (word of the column's LES region)
+        pk_at = self.at[L].ravel().astype(np.int64)  # (word of the column's packets)
+        a_pkt = self._a_packet
+        try:
+            mctr, nexp = _native.moe_pool_cut_les(self.words, self.probe[L], em_at, les_at, pk_at, self.base[L],
+                                            pool.stride(L), pool.slot[L], pool.expert[L], pool.last[L], clock,
+                                            pool.missed, meta_w, MR.item_at(S), item_w, mi, M_FLAGS, M_NITEM, M_NT,
+                                            M_NTH, M_LES, 0, MR.tpl_at(S), tpl, empty, MR.les_pk_word(S), mi,
+                                            MR.TASK2_AT if S == 8 else 0, self._a_chain, self.les_per[L],
+                                            0 if a_pkt is None else txn.bd_packet_bits(a_pkt),
+                                            np.asarray(MR.EXPERT_BDS, np.int64),
+                                            txn.BD_USE_NEXT, txn.BD_VALID, txn.BD_BURST_512B, txn.BD_AXCACHE,
+                                            txn.shim_lock_bits(release=(MR.LOCK_CH, 1)),
+                                            MR._ctl(txn.QUEUE[txn.MM2S][0], 1), MR._ctl(txn.SHIM_LOCK0 + 16 * MR.LOCK_DONE, 1),
+                                            MR._ctl(txn.SHIM_LOCK0 + 16 * MR.LOCK_CP, 1), POLL_S)
+        except _native.Error as e:  # (never pushed: an address outside the image would fault or hang the dispatch)
+            raise RuntimeError(f"layer {L}: {e}") from None
+        pool.count(L, int(nexp), int(mctr))
+        self.les_miss[L] = self.les_m[L] = int(mctr)
+        hit = 1.0 - mctr / max(int(nexp), 1)
+        self._pf_ema_hit = 0.8 * self._pf_ema_hit + 0.2 * hit
+        self._pf_steps += 1
+        if self._pf_steps >= 3:
+            if self._pf_ema_hit >= 0.90:
+                self._pf_paused = True
+            elif self._pf_ema_hit < 0.80:
+                self._pf_paused = False
+        # (the changed lines: the metadata (both passes), the packets (both passes))
+        lines = []
+        pk_word = MR.les_pk_word(S)
+        for c in range(COLS):
+            a, la = int(em_at[c]), int(les_at[c])
+            pa = int(pk_at[c])
+            lines += [np.arange(x * 4, (x + nn) * 4, 64) for x, nn in
+                      ((a, meta_w), (la, MR.tpl_at(S)), (pa, tpl.size), (la + pk_word, tpl.size))]
+        self.dev.flush_lines("ACT", np.concatenate(lines))
+        # (the counters' rest: the serve/bookkeeping as ``cut``)
+        used = pool.expert[L][pool.last[L] == clock]
+        if self.layers and L == self.layers[0] and self.tokens:
+            l0 = None
+            try:
+                w0, x0 = self._weight(L), self._read_x(L)
+                if w0 is not None and x0 is not None and x0.shape[0] == len(self.tokens):
+                    k0 = min(8, w0.shape[0])
+                    l0 = np.argpartition(-(x0 @ w0.T), k0 - 1, axis=1)[:, :k0]
+            except (AttributeError, KeyError, ValueError, TypeError):
+                l0 = None
+            for i, tok in enumerate(self.tokens):
+                idx = ((int(tok) * 2654435761) & 0xFFFFFFFF) >> 20 & 4095
+                self._l0_lut[idx] = (int(tok), np.asarray(l0[i], np.int64).copy() if l0 is not None
+                                     else np.asarray(used, np.int64).copy())
+        if (packed := pool._pf_packed.pop(L, None)) is not None and packed:
+            pool.prefetch_hits += len(packed & {int(e) for e in used})
+        if (pred := self._predicted_ids.pop(L, None)) is not None and pred.size:
+            pool.prefetch_reused += int(np.isin(used, pred).sum())
+        if self._trace_path:
+            with open(self._trace_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps({"layer": L, "experts": [used.tolist()]}) + "\n")
+        self._start_prefetch(self.layers.index(L))
+
+    def pack_les(self, L: int) -> None:
+        """The LES pack cut of layer L: its misses (the ``pool.missed``' first m pairs of the routing cut) packed into
+        their slots while the NPU runs the resident pass; the file's pages given back at the next cut; the step's
+        counters (``pool.served``' without the slots' changes)."""
+        self._events.append(("pack", L))
+        m = self.les_m.pop(L, 0)
+        if m:
+            self.pool.demand_pack(L, self.pool.missed[:m])
 
     def _wait(self, L: int) -> None:
         """Wait for the prefetch job of layer L (another layer's runs on meanwhile)."""

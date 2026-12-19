@@ -205,7 +205,7 @@ class QwenOverlay(ParoSteps, ModelOverlay):
                  drafts: bool | None = None, sequences: int = 1, taps: tuple[int, ...] = (), prefetch: int = 0,
                  prewarm: str | None = None, route_trace: str | None = None, io_threads: int = 0,
                  willneed: bool = False, sidecar: str | None = None, direct: bool = False, sidecar_drop: bool = False,
-                 sidecar_nocrc: bool = False):
+                 sidecar_nocrc: bool = False, les: bool = False):
         """slots: a step's token slots at most (default ``slots_of``, ``drafts``: whether a drafter's steps of several
         tokens run, default: whether the file has its own MTP layer); taps: a DFlash2 drafter's (a PARO checkpoint's: the
         layers whose input goes out as a plain copy too, ``paro_steps``; the image's ``taps``)."""
@@ -220,6 +220,7 @@ class QwenOverlay(ParoSteps, ModelOverlay):
         self.willneed = willneed
         self.sidecar_drop = sidecar_drop
         self.sidecar_nocrc = sidecar_nocrc
+        self.les_on = les  # (LES: the expert pool's two-pass decode, ``moe.pool``)
         self.sidecar = sidecar
         self.direct = direct
         cfg, img = self.cfg, self.image
@@ -465,11 +466,15 @@ class QwenOverlay(ParoSteps, ModelOverlay):
                 take("GSTATE", self.ghalf)
                 for cur in self._curs:
                     cur.nh = 3
-        self.xch, self.cp = {}, {}
+        self.xch, self.cp, self.les = {}, {}, None
         if self.moe:  # (per MoE layer its route object, per column its routing's objects and expert object; PART)
+            if self.les_on:
+                self.les = {}
             for L in self.layers:
                 self.xch[L] = take("ACT", XB * (2 if self.SLOTS == 8 else 1))  # (8 slots: a route object per 4 slots)
                 self.cp[L] = take("ACT", COLS * (cp_bytes(self.SLOTS) + XB))
+                if self.les is not None:  # (LES: the missing pass's metadata and packets: XB bytes a column)
+                    self.les[L] = take("ACT", COLS * XB)
             self.part = take("ACT", COLS * self.part_col)
             if self.paro:  # (per layer its combine's metadata objects: the next layer's copies, ``paro_steps.comb_meta``)
                 self.comb = {L: take("ACT", COLS * XB) for L in self.layers}
@@ -629,7 +634,9 @@ class QwenOverlay(ParoSteps, ModelOverlay):
                     moe_in[L] = (regs[0].off + regs[0].x0, regs[0].K)
             self.dev.cuts = Cuts(self.expert_pool, self.dev, self.cp, cp_bytes(self.SLOTS) + XB, self.SLOTS,
                                  moe_in=moe_in, packed=self.op.packed, prefetch=self.prefetch,
-                                 trace=self.route_trace, willneed=self.willneed)
+                                 trace=self.route_trace, willneed=self.willneed,
+                                 les=self.les if self.les_on else None, a_chain=self.op.a_chain,
+                                 a_packet=self.op.PACKET.get("A"))
         for s in range(1, self.sequences):
             self.select(s)
             self.reset()
