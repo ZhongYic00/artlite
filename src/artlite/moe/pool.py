@@ -618,6 +618,9 @@ class Cuts:
         self._trace_path = trace
         self._predicted_ids: dict[int, np.ndarray] = {}
         self._pred_z: dict[int, np.ndarray] = {}  # (raw predicted router logits of the last lookahead per layer)
+        self.tokens: list[int] = []  # (the current step's tokens, from OverlayModel.steps: the L0 LUT key)
+        self._l0_lut: dict[int, np.ndarray] = {}  # (token id -> the L0 experts it used: MobiInfer's 4096-entry LUT)
+        self._l0_layer: int | None = None
         self._residual: dict[int, np.ndarray] = {}  # (z_true - z_pred of the previous step; MobiInfer momentum)
         self._jobs: dict[int, Future] = {}
         self._router_w: dict[int, np.ndarray] = {}
@@ -645,6 +648,14 @@ class Cuts:
         self.pool.settle()
         self.words[self.zero] = 0
         self.dev.flush_lines("ACT", self.zero * 4)
+        if self.prefetch > 0 and self.tokens and self.layers and self._l0_lut:
+            L0 = self.layers[0]
+            ids = np.unique(np.concatenate([self._l0_lut[t] for t in self.tokens if t in self._l0_lut])) \
+                if any(t in self._l0_lut for t in self.tokens) else np.empty(0, np.int64)
+            if ids.size:
+                self._predicted_ids[L0] = ids.astype(np.int64)
+                if L0 not in self._jobs:
+                    self._jobs[L0] = self.pool.submit_prefetch(L0, ids.astype(np.int64))
 
     def cut(self, k: int) -> None:
         """At cut k: layer ``layers[k]``'s packets once in DDR (polled), their experts resident, their addresses
@@ -670,6 +681,11 @@ class Cuts:
             elif self._pf_ema_hit < 0.80:
                 self._pf_paused = False
         used = pool.expert[L][pool.last[L] == clock]  # (the experts this cut served: the slots at its clock)
+        if self.layers and L == self.layers[0] and self.tokens:
+            for tok in self.tokens:
+                if len(self._l0_lut) >= 4096 and tok not in self._l0_lut:
+                    self._l0_lut.pop(next(iter(self._l0_lut)), None)
+                self._l0_lut[tok] = np.asarray(used, np.int64).copy()
         if (packed := pool._pf_packed.pop(L, None)) is not None and packed:
             pool.prefetch_hits += len(packed & {int(e) for e in used})
         if (pred := self._predicted_ids.pop(L, None)) is not None and pred.size:
