@@ -749,8 +749,11 @@ class Cuts:
             return
         # (logit-residual momentum, MobiInfer's lookahead: z_adj = z_pred + gamma * (z_true(t-1) - z_pred(t-1));
         # here z_true is the current layer's router logits computed from its MoE input x and router weights)
-        wl = self._router_w.get(L)
-        if wl is not None:  # (only a router weight already loaded: never read the GGUF on the lookahead path)
+        try:
+            wl = self._weight(L)  # (cached after the first step; never a pack, only the router weight)
+        except (AttributeError, KeyError, ValueError, TypeError):
+            wl = None
+        if wl is not None:
             z_true = x @ wl.T
             zp = self._pred_z.get(L)
             if zp is not None and zp.shape == z_true.shape:
