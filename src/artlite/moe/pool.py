@@ -87,7 +87,7 @@ class ExpertPool:
     address): which expert each slot holds, an LRU clock per slot, the packs."""
 
     def __init__(self, image: Any, gguf: GGUFFile, out: np.ndarray, base: int, *, threads: int = 0,
-                 sidecar: str | Sidecar | None = None, direct: bool = False):
+                 sidecar: str | Sidecar | None = None, direct: bool = False, drop: bool = False):
         assert image.pool > 0 and image.slabs, "an image of an expert pool"
         self.img, self.gguf, self.out, self.base = image, gguf, out, base
         # (the sidecar manifest checked against this image and this GGUF, and its reader; None: no sidecar)
@@ -99,7 +99,7 @@ class ExpertPool:
                 self.sidecar = sidecar
             else:
                 self.sidecar = load_sidecar(sidecar, image=image, gguf=gguf)
-            self.sidecar_reader = self.sidecar.reader(direct=direct)
+            self.sidecar_reader = self.sidecar.reader(direct=direct, drop=drop)
             self.direct = bool(direct)
         else:
             self.direct = False
@@ -515,6 +515,8 @@ class ExpertPool:
                             f"{r.buffered_reads} ({r.buffered_bytes / 1e6:.1f} MB)")
                 else:
                     out += f"; O_DIRECT fallback to buffered ({r.direct_reason})"
+            if r.drop or r.dropped:
+                out += f"; page cache dropped {r.dropped}"
         return out
 
 

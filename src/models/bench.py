@@ -136,6 +136,8 @@ def arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--moe-direct", action="store_true",
                    help="with --moe-sidecar: read the sidecar's entries with O_DIRECT (4096-byte aligned staging "
                    "buffer; falls back to buffered pread and latches if the filesystem refuses it); default: off")
+    p.add_argument("--moe-sidecar-drop", action="store_true",
+                   help="with --moe-sidecar (buffered pread): POSIX_FADV_DONTNEED each entry's pages after reading")
     return p
 
 
@@ -358,6 +360,8 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit("artlite-bench: --moe-sidecar runs with an expert pool (--moe-slots or --moe-slot-plan)")
     if args.moe_direct and not args.moe_sidecar:
         sys.exit("artlite-bench: --moe-direct runs with --moe-sidecar")
+    if args.moe_sidecar_drop and not args.moe_sidecar:
+        sys.exit("artlite-bench: --moe-sidecar-drop runs with --moe-sidecar")
     if stale := stale_install():
         sys.stderr.write(f"artlite-bench: warning: {stale}\n")
     tests = plan(args)
@@ -380,7 +384,7 @@ def main(argv: list[str] | None = None) -> None:
                                    "moe_prewarm": args.moe_prewarm, "moe_slot_plan": args.moe_slot_plan,
                                    "moe_route_trace": args.moe_route_trace, "moe_io_threads": args.moe_io_threads,
                                    "moe_willneed": args.moe_willneed, "moe_sidecar": args.moe_sidecar,
-                                   "moe_direct": args.moe_direct}
+                                   "moe_direct": args.moe_direct, "moe_sidecar_drop": args.moe_sidecar_drop}
                                   if (args.moe_slots or args.moe_slot_plan) else {}))
             npu = model.load(capacity=capacity)
         except (OSError, ValueError, NotImplementedError) as e:

@@ -404,8 +404,8 @@ class Sidecar:
     def __contains__(self, key: tuple[int, int]) -> bool:
         return key in self.entries
 
-    def reader(self, *, direct: bool = False) -> SidecarReader:
-        return SidecarReader(self, direct=direct)
+    def reader(self, *, direct: bool = False, drop: bool = False) -> SidecarReader:
+        return SidecarReader(self, direct=direct, drop=drop)
 
 
 def load_sidecar(manifest_path: str, *, image: Any | None = None, gguf: Any | None = None,
@@ -454,9 +454,11 @@ class SidecarReader:
     the first time it is read. Counters: ``hits``, ``bytes``, ``s`` (entries, bytes, seconds), ``dio_reads``,
     ``dio_bytes``, ``buffered_reads``, ``buffered_bytes``, ``crc_checked``, ``dio_fallbacks``."""
 
-    def __init__(self, sidecar: Sidecar, *, direct: bool = False):
+    def __init__(self, sidecar: Sidecar, *, direct: bool = False, drop: bool = False):
         self.sidecar = sidecar
         self.path = sidecar.sidecar
+        self.drop = bool(drop)  # (parent buffered reads: POSIX_FADV_DONTNEED so the sidecar does not fill page cache)
+        self.dropped = 0
         self.want_direct = bool(direct)
         self.direct = bool(direct) and O_DIRECT != 0
         self.direct_reason: str | None = None if self.direct or not direct else "O_DIRECT not available on this platform"
@@ -569,6 +571,12 @@ class SidecarReader:
             self.buffered_bytes += en.nbytes
             self._check(en, buf)  # (the CRC first: a mismatch leaves the slot alone)
             _native.stream_copy(out, [(0, buf[:en.nbytes])])  # (sfence: the NPU reads the slot)
+            if self.drop:
+                try:
+                    os.posix_fadvise(self._fd, en.offset, en.nbytes, os.POSIX_FADV_DONTNEED)
+                    self.dropped += 1
+                except (AttributeError, OSError):
+                    self.drop = False
             self._done(en, t0)
 
     def _done(self, en: Entry, t0: float) -> None:

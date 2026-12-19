@@ -410,3 +410,18 @@ def test_model_file_mtime_is_soft(tmp_path: object) -> None:
         f.write(b"x")
     with pytest.raises(ValueError, match="size"):
         RS.load_sidecar(man, image=FakeImage(), gguf=g)
+
+
+def test_sidecar_drop_reads_and_counts(tmp_path: object) -> None:
+    """A reader with ``drop=True`` issues POSIX_FADV_DONTNEED for each buffered entry after reading it (counted in
+    ``dropped``) and still returns the correct bytes; the default reader does not drop."""
+    import os as _os
+    _out, man, _m, g = _write(tmp_path, {0: [3]})
+    im = FakeImage()
+    pool = Pool(im, g, sidecar=man, direct=False, drop=True)
+    pool.pack(0, [(3, 0)])
+    assert np.array_equal(pool.out[:RUN], _want(0, 3))
+    r = pool.sidecar_reader
+    assert r.drop == (_os.posix_fadvise is not None if hasattr(_os, "posix_fadvise") else False)
+    assert r.dropped == (1 if hasattr(_os, "posix_fadvise") else 0)
+    assert "page cache dropped" in pool.stats() or not hasattr(_os, "posix_fadvise")
