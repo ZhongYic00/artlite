@@ -514,6 +514,8 @@ class ExpertPool:
                     f"{r.bytes / 1e6:.1f} MB in {self.sidecar_s:.2f} s "
                     f"({r.bytes / 1e6 / max(self.sidecar_s, 1e-9):.0f} MB/s), fallback {self.sidecar_fallback} "
                     f"packs in {self.fallback_s:.2f} s, {r.crc_checked} CRC checked")
+            if getattr(r, "merged_runs", 0):
+                out += f", {r.merged_runs} merged reads"
             if r.want_direct:
                 if r.direct:
                     out += (f"; O_DIRECT {r.dio_reads} reads ({r.dio_bytes / 1e6:.1f} MB), buffered "
