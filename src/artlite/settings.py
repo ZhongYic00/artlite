@@ -229,6 +229,10 @@ LES_TRACE = _declare(
 LES_SERIAL = _declare(
     "LES_SERIAL", "flag", OFF, "diagnosis only: the LES decode's parts waited for one by one (``dispatch_wait`` after "
     "each: the trace's ``part_wait`` events name each part's own NPU time; not for timing)", _on_when_one)
+MOE_NATIVE_BATCH = _declare(
+    "MOE_NATIVE_BATCH", "flag", ON, "the MoE sidecar's direct-to-slot reads go as one native ``_native.FileReads`` "
+    "batch per pack (O_DIRECT straight into the aligned slot BO, one sfence); off: the Python thread pool of "
+    "``SidecarReader.read_into_direct``", _off_when_zero)
 VERIFY_TXN = _declare(
     "VERIFY_TXN", "flag", OFF, "check every host-built transaction where it is built or loaded (``txn.verify``: "
     "AxQoS 0, valid BDs, token controllers, the shim channels' queues; the tests turn it on)", _on_when_one)
