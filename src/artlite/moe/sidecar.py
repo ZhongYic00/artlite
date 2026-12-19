@@ -459,6 +459,7 @@ class SidecarReader:
         self.path = sidecar.sidecar
         self.drop = bool(drop)  # (parent buffered reads: POSIX_FADV_DONTNEED so the sidecar does not fill page cache)
         self.dropped = 0
+        self.merged_runs = 0
         self.want_direct = bool(direct)
         self.direct = bool(direct) and O_DIRECT != 0
         self.direct_reason: str | None = None if self.direct or not direct else "O_DIRECT not available on this platform"
@@ -579,6 +580,84 @@ class SidecarReader:
                     self.drop = False
             self._done(en, t0)
 
+    def read_many(self, items: list[tuple[Entry, np.ndarray]], *, merge: int = 4) -> None:
+        """Read a batch of entries into their slot runs; consecutive entries (in file order, max ``merge`` entries /
+        a contiguous -- their offsets adjacent) are one ``preadv`` (MobiInfer's read-merging, its ``MERGE_MAX_EXPERTS``
+        default 4); any failure falls back to each entry's own read (never mixes up a slot)."""
+        if len(items) <= 1 or merge <= 1 or any(en.nbytes % ALIGN for en, _ in items):
+            for en, dst in items:
+                self.read_into(en, dst)
+            return
+        # (in file order by offset; keep the original destination views for each entry)
+        order = sorted(range(len(items)), key=lambda i: items[i][0].offset)
+        i = 0
+        while i < len(order):
+            jets = [order[i]]
+            while len(jets) < merge:
+                a = items[jets[-1]][0]
+                b = items[order[i + len(jets)]][0] if i + len(jets) < len(order) else None
+                if b is None or b.offset != a.offset + _align_up(a.nbytes) or b.nbytes != a.nbytes:
+                    break
+                jets.append(order[i + len(jets)])
+            if len(jets) == 1:
+                en, dst = items[jets[0]]
+                self.read_into(en, dst)
+                i += 1
+                continue
+            en0 = items[jets[0]][0]
+            n = en0.nbytes
+            if self.direct and self._dfd >= 0 and (en0.offset % ALIGN == 0) and (n % ALIGN == 0):
+                fd = self._dfd
+                direct = True
+            elif en0.offset % ALIGN == 0 and en0.offset + len(jets) * n <= self.sidecar.size:
+                fd = self._fd
+                direct = False
+            else:
+                for j in jets:
+                    en, dst = items[j]
+                    self.read_into(en, dst)
+                i += len(jets)
+                continue
+            stride = _align_up(n)
+            total = len(jets) * stride
+            try:
+                buf = self._staging(total)
+                self._pread_all(fd, memoryview(buf[:total]).cast("B"), en0.offset)
+            except (OSError, SidecarError):
+                if direct:  # (a refused O_DIRECT read: latch and retry each buffered)
+                    self._latch("preadv O_DIRECT: batch refused")
+                    for j in jets:
+                        en, dst = items[j]
+                        self.read_into(en, dst)
+                    i += len(jets)
+                    continue
+                for j in jets:
+                    en, dst = items[j]
+                    self.read_into(en, dst)
+                i += len(jets)
+                continue
+            for k, j in enumerate(jets):
+                en, dst = items[j]
+                part = buf[k * stride:k * stride + n]
+                key = (en.layer, en.expert)
+                if key not in self._crc_ok:
+                    got = zlib.crc32(part) & 0xFFFFFFFF
+                    if got != en.crc32:
+                        # (one bad entry: re-read it alone so its error is exact; the others already written stay valid)
+                        self.read_into(en, dst)
+                        continue
+                    self._crc_ok.add(key)
+                    self.crc_checked += 1
+                _native.stream_copy(dst[:n], [(0, part)])
+            self.hits += len(jets)
+            self.bytes += n * len(jets)
+            self.buffered_reads += 0 if direct else 1
+            self.buffered_bytes += 0 if direct else n * len(jets)
+            self.dio_reads += 1 if direct else 0
+            self.dio_bytes += n * len(jets) if direct else 0
+            self.merged_runs += 1
+            i += len(jets)
+
     def _done(self, en: Entry, t0: float) -> None:
         self.hits += 1
         self.bytes += en.nbytes
@@ -590,6 +669,8 @@ class SidecarReader:
         mb = self.bytes / 1e6
         out = (f"sidecar {self.hits} entries {mb:.1f} MB in {self.s:.2f} s ({mb / max(self.s, 1e-9):.0f} MB/s), "
                f"{self.crc_checked} CRC checked")
+        if self.merged_runs:
+            out += f", {self.merged_runs} merged reads"
         if self.want_direct:
             if self.direct:
                 out += (f"; O_DIRECT {self.dio_reads} reads ({self.dio_bytes / 1e6:.1f} MB), buffered "

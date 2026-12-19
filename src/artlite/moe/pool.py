@@ -87,9 +87,10 @@ class ExpertPool:
     address): which expert each slot holds, an LRU clock per slot, the packs."""
 
     def __init__(self, image: Any, gguf: GGUFFile, out: np.ndarray, base: int, *, threads: int = 0,
-                 sidecar: str | Sidecar | None = None, direct: bool = False, drop: bool = False):
+                 sidecar: str | Sidecar | None = None, direct: bool = False, drop: bool = False, merge: int = 4):
         assert image.pool > 0 and image.slabs, "an image of an expert pool"
         self.img, self.gguf, self.out, self.base = image, gguf, out, base
+        self.merge = int(merge)
         # (the sidecar manifest checked against this image and this GGUF, and its reader; None: no sidecar)
         self.sidecar: Sidecar | None = None
         self.sidecar_reader: SidecarReader | None = None
@@ -174,9 +175,13 @@ class ExpertPool:
             rest = [(e, at) for e, at in experts if (L, e) not in self.sidecar.entries]
             if hit:  # (the sidecar's entries: buffered pread or O_DIRECT into an aligned staging buffer, then a copy)
                 t1 = time.perf_counter()
-                for e, at in hit:
-                    en = self.sidecar.entries[(L, e)]
-                    self.sidecar_reader.read_into(en, self.out[at:at + en.nbytes])
+                items = [(self.sidecar.entries[(L, e)], self.out[at:at + self.sidecar.entries[(L, e)].nbytes])
+                         for e, at in hit]
+                if hasattr(self.sidecar_reader, "read_many"):
+                    self.sidecar_reader.read_many(items, merge=self.merge)
+                else:
+                    for en, dst in items:
+                        self.sidecar_reader.read_into(en, dst)
                 self.sidecar_s += time.perf_counter() - t1
             self.sidecar_hits += len(hit)
             self.sidecar_fallback += len(experts) - len(hit)

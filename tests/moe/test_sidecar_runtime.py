@@ -425,3 +425,35 @@ def test_sidecar_drop_reads_and_counts(tmp_path: object) -> None:
     assert r.drop == (_os.posix_fadvise is not None if hasattr(_os, "posix_fadvise") else False)
     assert r.dropped == (1 if hasattr(_os, "posix_fadvise") else 0)
     assert "page cache dropped" in pool.stats() or not hasattr(_os, "posix_fadvise")
+
+
+def test_read_many_merges_adjacent_entries(tmp_path: object) -> None:
+    """Consecutive sidecar entries (4096-aligned runs, offset adjacent) read as one run (max ``merge``); non-aligned
+    fake runs fall back to single reads."""
+    _out, man, _m, g = _write(tmp_path, {0: [1, 2, 3, 4]})
+    im = FakeImage()
+    pool = Pool(im, g, sidecar=man, merge=4)
+    pool.pack(0, [(1, 0), (2, 64), (3, 128), (4, 192)], release=False)
+    for e, at in ((1, 0), (2, 64), (3, 128), (4, 192)):
+        assert np.array_equal(pool.out[at:at + RUN], _want(0, e))
+    r = pool.sidecar_reader
+    assert r.hits == 4 and r.crc_checked == 4 and r.merged_runs == 0  # (64-byte fake runs: not 4096-aligned)
+
+    # (aligned 4096-byte runs: build a real sidecar with 4096-byte entries and merge 4 adjacent entries)
+    import zlib
+
+    from artlite.moe.sidecar import Entry, SidecarReader
+    out = str(tmp_path) + "/m.bin"
+    payload = b"".join(bytes([(i * 17 + 1) & 0xFF]) * 4096 for i in range(4))
+    with open(out, "wb") as f:
+        f.write(payload)
+    ents = [Entry(0, e, i * 4096, 4096, zlib.crc32(payload[i * 4096:(i + 1) * 4096]) & 0xFFFFFFFF)
+            for i, e in enumerate((1, 2, 3, 4))]
+    sc_obj = SimpleNamespace(sidecar=out, size=len(payload),
+                             entries={(e.layer, e.expert): e for e in ents})
+    rd2 = SidecarReader(sc_obj, direct=False)
+    dsts = [np.zeros(4096, np.uint8) for _ in ents]
+    rd2.read_many(list(zip(ents, dsts, strict=True)), merge=4)
+    assert rd2.merged_runs == 1 and rd2.hits == 4 and rd2.crc_checked == 4
+    for i, d in enumerate(dsts):
+        assert (d == ((i * 17 + 1) & 0xFF)).all()
