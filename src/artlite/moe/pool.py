@@ -116,6 +116,9 @@ class ExpertPool:
         self.C = max(self.layer_C.values())  # (the largest layer's slots: the shared miss buffer)
         self.prefetch_slots = max(0, int(prefetch))  # (the last K slots of each layer: the lookahead's, never demand's)
         self._sidecar_pool: ThreadPoolExecutor | None = None
+        self._demand_cond = threading.Condition()
+        self._demand_active = 0
+        self._demand_waits = 0
         self.demand_C = {L: max(1, self.layer_C[L] - self.prefetch_slots) for L in self.layers}
         self.prewarm_pinned: set[int] = set()  # (layers whose prewarmed hot set stays pinned through prefill settle)
         self.ring = max(self.E - c for c in self.layer_C.values())  # (a ring half: the most experts a visit packs)
@@ -317,6 +320,11 @@ class ExpertPool:
         demand expert; the demand's ``serve`` sees them as residents."""
         if len(experts) == 0:
             return 0.0
+        if self._demand_active:  # (MobiInfer demand priority: background prefetch waits for the demand's pack)
+            with self._demand_cond:
+                self._demand_waits += 1
+                while self._demand_active:
+                    self._demand_cond.wait()
         experts = np.sort(np.asarray(experts, np.int64))  # (ascending: a layer's rows of a tensor read in file order)
         t0 = time.perf_counter()
         self.clock += 1
@@ -415,8 +423,16 @@ class ExpertPool:
         if m:
             self.misses += m
             self.layer_misses[L] += m
-            self.decode_s += self.pack(L, [(int(e), self.slot_at(L, int(f))) for e, f in self.missed[:m]],
-                                       release=False)
+            with self._demand_cond:
+                self._demand_active += 1
+                self._demand_cond.notify_all()
+            try:
+                self.decode_s += self.pack(L, [(int(e), self.slot_at(L, int(f))) for e, f in self.missed[:m]],
+                                           release=False)
+            finally:
+                with self._demand_cond:
+                    self._demand_active -= 1
+                    self._demand_cond.notify_all()
 
     # ------------------------------------------------------------------
     # The prefill: a chunk's experts through the ring
@@ -567,6 +583,8 @@ class ExpertPool:
                     f"{self.prefetch_s:.2f} s")
         if self.momentum_applied:
             out += f"; momentum {self.momentum_applied} lookahead residuals"
+        if self._demand_waits:
+            out += f"; demand-priority waits {self._demand_waits}"
         if self.wn_experts:
             out += (f"; willneed {self.wn_experts} experts in {self.wn_ranges} ranges "
                     f"({self.wn_bytes / 1e6:.1f} MB) in {self.wn_s:.2f} s")
