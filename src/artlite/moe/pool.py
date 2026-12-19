@@ -630,6 +630,8 @@ class ExpertPool:
                             f"{r.buffered_reads} ({r.buffered_bytes / 1e6:.1f} MB)")
                     if getattr(r, "direct_to_slot", 0):
                         out += f", direct-to-slot {r.direct_to_slot}"
+                    if getattr(r, "native_batches", 0):
+                        out += f" (native batches {r.native_batches}, {r.native_bytes / 1e6:.1f} MB)"
                 else:
                     out += f"; O_DIRECT fallback to buffered ({r.direct_reason})"
             if r.drop or r.dropped:
