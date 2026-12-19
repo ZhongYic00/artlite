@@ -456,6 +456,14 @@ class ExpertPool:
                 self._demand_active -= 1
                 self._demand_cond.notify_all()
 
+    def submit_demand_pack(self, L: int, misses: np.ndarray) -> Future:
+        """Queue the LES layer's miss pack on the pool's worker; ``settle`` waits for it at the next step."""
+        def job() -> float:
+            t0 = time.perf_counter()
+            self.demand_pack(L, misses)
+            return time.perf_counter() - t0
+        return self._submit(job)
+
     # ------------------------------------------------------------------
     # The prefill: a chunk's experts through the ring
     # ------------------------------------------------------------------
@@ -865,7 +873,11 @@ class Cuts:
         self._events.append(("pack", L))
         m = self.les_m.pop(L, 0)
         if m:
-            self.pool.demand_pack(L, self.pool.missed[:m])
+            if self.pool.sidecar_reader is not None:
+                # (the worker packs while the NPU runs the resident pass; copy the shared miss buffer before the next cut)
+                self.pool.submit_demand_pack(L, self.pool.missed[:m].copy())
+            else:  # (the GGUF mapping path: keep the pack synchronous so the page release cannot race it)
+                self.pool.demand_pack(L, self.pool.missed[:m])
 
     def _wait(self, L: int) -> None:
         """Wait for the prefetch job of layer L (another layer's runs on meanwhile)."""
