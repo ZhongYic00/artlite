@@ -140,6 +140,7 @@ class ExpertPool:
         self.demand_slot_boundary = self.demand_C
         self.prefetch_s = 0.0
         self.prefetch_reused = 0  # (predicted experts that a demand found resident)
+        self.momentum_applied = 0  # (lookahead predictions with a logit-residual momentum term)
         self.wn_experts = self.wn_ranges = self.wn_bytes = 0  # (the lookahead's MADV_WILLNEED hints)
         self.wn_s = 0.0
         self._parts_cache: dict[int, list] = {}
@@ -560,6 +561,8 @@ class ExpertPool:
         if self.prefetched:
             out += (f"; lookahead {self.prefetched} predicted, {self.prefetch_misses} packed, "
                     f"{self.prefetch_reused} reused by demand in {self.prefetch_s:.2f} s")
+        if self.momentum_applied:
+            out += f"; momentum {self.momentum_applied} lookahead residuals"
         if self.wn_experts:
             out += (f"; willneed {self.wn_experts} experts in {self.wn_ranges} ranges "
                     f"({self.wn_bytes / 1e6:.1f} MB) in {self.wn_s:.2f} s")
@@ -609,6 +612,8 @@ class Cuts:
         self.S = 1
         self._trace_path = trace
         self._predicted_ids: dict[int, np.ndarray] = {}
+        self._pred_z: dict[int, np.ndarray] = {}  # (raw predicted router logits of the last lookahead per layer)
+        self._residual: dict[int, np.ndarray] = {}  # (z_true - z_pred of the previous step; MobiInfer momentum)
         self._jobs: dict[int, Future] = {}
         self._router_w: dict[int, np.ndarray] = {}
         self._prefetch_error: str | None = None
@@ -742,13 +747,28 @@ class Cuts:
         x = self._read_x(L)
         if x is None:
             return
+        # (logit-residual momentum, MobiInfer's lookahead: z_adj = z_pred + gamma * (z_true(t-1) - z_pred(t-1));
+        # here z_true is the current layer's router logits computed from its MoE input x and router weights)
+        wl = self._router_w.get(L)
+        if wl is not None:  # (only a router weight already loaded: never read the GGUF on the lookahead path)
+            z_true = x @ wl.T
+            zp = self._pred_z.get(L)
+            if zp is not None and zp.shape == z_true.shape:
+                self._residual[L] = (z_true - zp).astype(np.float32)
         for t in targets:
             if t in self._jobs:
                 continue
             w = self._weight(t)
             if w is None:
                 continue
-            ids = self._predicted(x @ w.T, self.prefetch)
+            raw = x @ w.T
+            self._pred_z[t] = raw
+            logits = raw
+            res = self._residual.get(t)
+            if res is not None and res.shape == raw.shape:
+                logits = raw + 0.5 * res  # (gamma: half, between GDN 0.5 and full-attn 0.75)
+                self.pool.momentum_applied += 1
+            ids = self._predicted(logits, self.prefetch)
             if not ids:
                 continue
             arr = np.asarray(ids, np.int64)
