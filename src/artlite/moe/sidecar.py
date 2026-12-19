@@ -473,6 +473,10 @@ class SidecarReader:
         self.direct_reason: str | None = None if self.direct or not direct else "O_DIRECT not available on this platform"
         self._fd = -1  # (the buffered descriptor: shared, ``pread`` is thread safe)
         self._dfd = -1  # (the O_DIRECT descriptor)
+        self._native: Any = None  # (the native direct batcher over this sidecar file; built on first use)
+        self._native_unavailable = False
+        self.native_batches = 0
+        self.native_bytes = 0
         self._buf: np.ndarray | None = None  # (the aligned staging buffer, reused under ``_lock``)
         self._lock = threading.Lock()
         self._crc_ok: set[tuple[int, int]] = set()
@@ -519,6 +523,7 @@ class SidecarReader:
                         pass
             self._fd = self._dfd = -1
             self._buf = None
+            self._native = None  # (its own descriptors: closed with the batcher)
 
     def _staging(self, n: int) -> np.ndarray:
         """A 4096-aligned staging buffer of at least n bytes (the O_DIRECT read length: n rounded up)."""
@@ -733,6 +738,74 @@ class SidecarReader:
             self._done(en, t0)
         _native.sfence()  # (the NPU reads this slot next)
 
+    def _native_batcher(self) -> Any:
+        """The ``_native.FileReads`` over this sidecar (O_DIRECT, past the page cache), built on first use; None when it
+        cannot be built (no ``O_DIRECT`` at the open: the batcher would read buffered)."""
+        if self._native is not None:
+            return self._native
+        if self._native_unavailable or not self.want_direct:
+            return None
+        try:
+            fr = _native.FileReads([self.path], True, 8)
+        except Exception:  # noqa: BLE001 (no native FileReads, a path it cannot open: the Python path stays in charge)
+            self._native_unavailable = True
+            return None
+        if not fr.direct:
+            self._native_unavailable = True
+            return None
+        self._native = fr
+        return fr
+
+    def read_batch(self, items: list[tuple[Entry, np.ndarray]], out: np.ndarray) -> bool:
+        """One native batch of direct-to-slot reads: every entry of ``items`` read O_DIRECT by ``_native.FileReads``
+        straight into its aligned slot run in ``out`` (several threads, no staging bounce, no Python pool / syscall
+        per entry), then the CRC32 of each entry once (first read), then one ``sfence``. Returns False (nothing read:
+        the caller uses the per-entry path, e.g. Python ``read_into_direct``) when ``out`` is not contiguous, a slot
+        run is not 4096-aligned or too short, an entry's padded read would pass the file end, the native batcher
+        cannot be built, or its read fails (a short read is a ``SidecarError``, never latched). The entries read are
+        exactly the ones the per-entry direct path would read."""
+        if not items or not self.direct or self._dfd < 0 or self._direct_slot_ok is False:
+            return False
+        if not out.flags.c_contiguous:
+            return False
+        A = _native.FileReads.ALIGN
+        base = int(out.ctypes.data)
+        n = len(items)
+        reads = np.zeros((n, 4), np.int64)
+        for i, (en, dst) in enumerate(items):
+            need = _align_up(en.nbytes)
+            if (dst.shape[0] < need or en.nbytes % A or need % A or en.offset % A
+                    or en.offset + need > self.sidecar.size):
+                return False
+            p = int(dst.ctypes.data)
+            if p % A or p < base or p + need > base + out.shape[0]:
+                return False
+            reads[i] = (0, en.offset, need, p - base)
+        fr = self._native_batcher()
+        if fr is None:
+            return False
+        t0 = time.perf_counter()
+        try:
+            fr.read(out, reads)
+        except Exception:  # noqa: BLE001 (a read error: nothing latched, the per-entry path retries and decides)
+            return False
+        for en, dst in items:
+            self._check(en, dst[:en.nbytes])  # (the CRC once; a mismatch raises, like the per-entry path)
+        _native.sfence()  # (the NPU reads these slots next)
+        t1 = time.perf_counter()
+        nbytes = sum(en.nbytes for en, _ in items)
+        with self._lock:
+            self._direct_slot_ok = True
+            self.direct_to_slot += n
+            self.dio_reads += n
+            self.dio_bytes += nbytes
+            self.native_batches += 1
+            self.native_bytes += nbytes
+            self.hits += n
+            self.bytes += nbytes
+            self.s += t1 - t0
+        return True
+
     def _done(self, en: Entry, t0: float) -> None:
         self.hits += 1
         self.bytes += en.nbytes
@@ -752,6 +825,8 @@ class SidecarReader:
                         f"{self.buffered_reads} ({self.buffered_bytes / 1e6:.1f} MB)")
                 if self.direct_to_slot:
                     out += f", direct-to-slot {self.direct_to_slot}"
+                if self.native_batches:
+                    out += f" (native batches {self.native_batches}, {self.native_bytes / 1e6:.1f} MB)"
             else:
                 out += f"; O_DIRECT failed, buffered fallback ({self.direct_reason})"
         else:

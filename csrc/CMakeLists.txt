@@ -7,6 +7,7 @@ add_library(artlite_core OBJECT
   artlite/dequant.cpp
   artlite/engram.cpp
   artlite/executable.cpp
+  artlite/file_reads.cpp
   artlite/gguf_json.cpp
   artlite/memory.cpp
   artlite/moe_host.cpp

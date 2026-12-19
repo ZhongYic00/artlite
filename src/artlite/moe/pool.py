@@ -193,12 +193,15 @@ class ExpertPool:
                 r = self.sidecar_reader
                 if (len(items) > 1 and getattr(r, "direct", False)
                         and (r._direct_slot_ok is not False)):
-                    # (direct-to-slot: the reads are independent slots; O_DIRECT preadv runs in the IO pool)
-                    if self._sidecar_pool is None:
-                        self._sidecar_pool = ThreadPoolExecutor(max_workers=max(1, min(8, self.threads)))
-                    futs = [self._sidecar_pool.submit(r.read_into_direct, en, dst) for en, dst in items]
-                    for f in futs:
-                        f.result()
+                    # (direct-to-slot: one native FileReads batch straight into the slots, then one sfence; the
+                    # Python IO pool only when the batch cannot take the slots, e.g. unaligned runs)
+                    batch = getattr(r, "read_batch", None)
+                    if not (batch is not None and batch(items, self.out)):
+                        if self._sidecar_pool is None:
+                            self._sidecar_pool = ThreadPoolExecutor(max_workers=max(1, min(8, self.threads)))
+                        futs = [self._sidecar_pool.submit(r.read_into_direct, en, dst) for en, dst in items]
+                        for f in futs:
+                            f.result()
                 elif hasattr(r, "read_many"):
                     r.read_many(items, merge=self.merge)
                 else:

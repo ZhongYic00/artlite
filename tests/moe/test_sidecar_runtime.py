@@ -16,6 +16,7 @@ import pytest
 
 from artlite.moe import pool as P
 from artlite.moe import sidecar as RS
+from artlite.moe.sidecar import SidecarReader
 from models import moe_sidecar as S
 from tests.moe.test_sidecar import fake_pack_tiles
 
@@ -486,3 +487,160 @@ def test_sidecar_nocrc_skips_verification(tmp_path: object) -> None:
     assert np.array_equal(pool.out[:RUN], _want(0, 3))
     assert pool.sidecar_reader.crc_checked == 0 and not pool.sidecar_reader.verify
     assert "CRC off" in pool.stats()
+
+
+def _aligned_sidecar(tmp_path: object, n: int = 4, size: int = 4096) -> tuple:
+    """A sidecar file of ``n`` 4096-byte entries (file offset i * 4096, entry expert i + 1) with their Entry tuples."""
+    import zlib
+
+    from artlite.moe.sidecar import Entry
+
+    path = str(tmp_path) + "/native.bin"
+    payload = b"".join(bytes([(i * 17 + 1) & 0xFF]) * size for i in range(n))
+    with open(path, "wb") as f:
+        f.write(payload)
+    ents = [Entry(0, i + 1, i * size, size, zlib.crc32(payload[i * size:(i + 1) * size]) & 0xFFFFFFFF)
+            for i in range(n)]
+    return path, ents, payload
+
+
+def _aligned_out(n: int, size: int = 4096) -> np.ndarray:
+    """A 4096-aligned uint8 buffer of n * size bytes (the direct-to-slot BO's alignment)."""
+    pad = np.zeros(n * size + RS.ALIGN, np.uint8)
+    a0 = (-pad.ctypes.data) % RS.ALIGN
+    return pad[a0:a0 + n * size]
+
+
+def test_read_batch_native_direct_to_slot(tmp_path: object) -> None:
+    """``SidecarReader.read_batch``: one native ``_native.FileReads`` batch reads the entries O_DIRECT straight into
+    aligned slot runs (no staging copy, no Python pool), counts them, checks their CRC once; bytes equal the file,
+    the bytes around the runs stay as they were; a second batch of the same entries checks no CRC again."""
+    if not getattr(os, "O_DIRECT", 0):
+        pytest.skip("no O_DIRECT on this platform")
+    path, ents, payload = _aligned_sidecar(tmp_path, 4)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECT)
+        os.close(fd)
+    except OSError:
+        pytest.skip("O_DIRECT not supported here")
+    sc_obj = SimpleNamespace(sidecar=path, size=len(payload), entries={(0, e.expert): e for e in ents})
+    rd = SidecarReader(sc_obj, direct=True)
+    if not rd.direct:
+        pytest.skip(f"O_DIRECT latched: {rd.direct_reason}")
+    pad = np.full(4 * 4096 + 2 * RS.ALIGN, 0x5A, np.uint8)
+    a0 = (-pad.ctypes.data) % RS.ALIGN
+    out = pad[a0:a0 + 4 * 4096]
+    items = [(e, out[i * 4096:(i + 1) * 4096]) for i, e in enumerate(ents)]
+    assert rd.read_batch(items, out)
+    for i in range(4):
+        assert np.array_equal(out[i * 4096:(i + 1) * 4096], np.frombuffer(payload[i * 4096:(i + 1) * 4096], np.uint8))
+    assert (pad[:a0] == 0x5A).all() and (pad[a0 + 4 * 4096:] == 0x5A).all()
+    assert rd.native_batches == 1 and rd.native_bytes == 4 * 4096 and rd.crc_checked == 4
+    assert rd.direct_to_slot == 4 and rd.dio_reads == 4 and rd.dio_bytes == 4 * 4096 and rd.hits == 4
+    assert rd.bytes == 4 * 4096 and rd._direct_slot_ok is True
+    assert "native batches 1" in rd.stats()
+    rd.read_batch(items, out)  # (again: the CRC is checked once per entry)
+    assert rd.crc_checked == 4 and rd.native_batches == 2
+    rd.close()
+
+
+def test_read_batch_refuses_unaligned_and_bad_crc(tmp_path: object) -> None:
+    """``read_batch`` returns False (nothing read, the caller's per-entry path) for an unaligned run, a short run or
+    an entry whose padded read would pass the file end; a CRC32 mismatch raises ``SidecarError`` like the per-entry
+    path (the slot is not handed back as read)."""
+    if not getattr(os, "O_DIRECT", 0):
+        pytest.skip("no O_DIRECT on this platform")
+    path, ents, payload = _aligned_sidecar(tmp_path, 2)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECT)
+        os.close(fd)
+    except OSError:
+        pytest.skip("O_DIRECT not supported here")
+    sc_obj = SimpleNamespace(sidecar=path, size=len(payload), entries={(0, e.expert): e for e in ents})
+    rd = SidecarReader(sc_obj, direct=True)
+    if not rd.direct:
+        pytest.skip(f"O_DIRECT latched: {rd.direct_reason}")
+    out = _aligned_out(2)
+    assert not rd.read_batch([(ents[0], out[16:4096 + 16])], out)  # (unaligned run: refused, nothing counted)
+    assert not rd.read_batch([(ents[0], out[:100])], out)  # (too short for the padded read)
+    assert rd.native_batches == 0 and rd.hits == 0 and rd.crc_checked == 0
+    # (a CRC mismatch: the entry's manifest CRC is wrong)
+    from artlite.moe.sidecar import Entry
+    bad = Entry(0, 1, ents[0].offset, ents[0].nbytes, ents[0].crc32 ^ 1)
+    sc_obj.entries[(0, 1)] = bad
+    with pytest.raises(RS.SidecarError):
+        rd.read_batch([(bad, out[:4096])], out)
+    rd.close()
+
+
+class BigImage(FakeImage):
+    """FakeImage with 8192-byte expert runs (two 2048-byte halves, a 4096-byte stride): 4096-aligned slot runs, so the
+    native direct batch can take the slots."""
+
+    def __init__(self, E: int = 8, slots: dict[int, int] | None = None) -> None:
+        self.E = E
+        self.slots = slots or {0: 4}
+        self.slabs = []
+        off = 4096
+        for L, c in self.slots.items():
+            base = off
+            for i, name in enumerate(("exp_gu", "exp_down")):
+                self.slabs.append(SimpleNamespace(layer=L, name=name, cols=2 * E, col_bytes=2048,
+                                                  col_stride=4096, offset=base + i * 2048,
+                                                  blocks=[SimpleNamespace(tensors=(f"blk.{L}.slab{i}",))]))
+            off += 2 * c * 8192
+        self.pool = self.slots[0]
+        self.nbytes = off
+
+
+def test_pack_uses_native_batch_when_direct_aligned(tmp_path: object, monkeypatch: pytest.MonkeyPatch) -> None:
+    """``ExpertPool.pack`` with 4096-aligned slot runs and a direct sidecar takes the native batch (one call per
+    pack, the entries' bytes right, the counters counted once); the bytes around the slots stay untouched."""
+    if not getattr(os, "O_DIRECT", 0):
+        pytest.skip("no O_DIRECT on this platform")
+    img = BigImage()
+    try:
+        g = _model(tmp_path)
+        lay = S.layout_of_image(img)
+        out = os.path.join(str(tmp_path), "big.bin")
+        man = os.path.join(str(tmp_path), "big.json")
+        S._write_sidecar(img, lay, {0: [1, 2, 3]}, out=out, manifest=man, files=S.model_files(g),
+                         n_experts=8, slots=4, slot_plan=None)
+    except Exception as e:  # noqa: BLE001 (builder details outside this path's scope: the sidecar tests above cover it)
+        pytest.skip(f"sidecar builder could not lay out the aligned image: {e}")
+    try:
+        fd = os.open(out, os.O_RDONLY | os.O_DIRECT)
+        os.close(fd)
+    except OSError:
+        pytest.skip("O_DIRECT not supported here")
+
+    class APool(P.ExpertPool):
+        def __init__(self, image: FakeImage, gguf: FakeGGUF, **kw: object) -> None:
+            pad = np.full(image.nbytes + RS.ALIGN, 0x5A, np.uint8)
+            a0 = (-pad.ctypes.data) % RS.ALIGN
+            self._pad = pad
+            super().__init__(image, gguf, pad[a0:a0 + image.nbytes], 0, **kw)
+
+    pool = APool(img, g, sidecar=man, direct=True)
+    r = pool.sidecar_reader
+    if not r.direct:
+        pytest.skip(f"O_DIRECT latched: {r.direct_reason}")
+    assert pool.out.ctypes.data % RS.ALIGN == 0
+    calls: list[int] = []
+    orig = r.read_batch
+
+    def rec(items: list, buf: np.ndarray) -> bool:
+        calls.append(len(items))
+        return orig(items, buf)
+
+    r.read_batch = rec  # type: ignore[method-assign]
+    pool.pack(0, [(1, 0), (2, 8192), (3, 16384)], release=False)
+    assert calls == [3]
+    with open(out, "rb") as f:
+        raw = np.frombuffer(f.read(), np.uint8)
+    for e, at in ((1, 0), (2, 8192), (3, 16384)):
+        entry = r.sidecar.entries[(0, e)]
+        assert np.array_equal(pool.out[at:at + 8192], raw[entry.offset:entry.offset + 8192])
+    assert r.native_batches == 1 and r.hits == 3 and r.crc_checked == 3 and pool.sidecar_hits == 3
+    assert (pool.out[24576:32768] == 0x5A).all()  # (the fourth, unused run untouched)
+    pool.close()
