@@ -548,6 +548,20 @@ class SidecarReader:
         self._crc_ok.add(key)
         self.crc_checked += 1
 
+    def _check_parallel(self, en: Entry, buf: np.ndarray) -> None:
+        """CRC check from a parallel reader: zlib outside the lock, counters inside it (a mismatch raises)."""
+        key = (en.layer, en.expert)
+        if key in self._crc_ok:
+            return
+        got = zlib.crc32(buf[:en.nbytes]) & 0xFFFFFFFF
+        if got != en.crc32:
+            raise SidecarError(f"{self.path}: entry {en.layer}:{en.expert} (offset {en.offset}, {en.nbytes} bytes): "
+                               f"CRC32 {got:08x} != manifest {en.crc32:08x} (sidecar corrupt? rebuild it)")
+        with self._lock:
+            if key not in self._crc_ok:
+                self._crc_ok.add(key)
+                self.crc_checked += 1
+
     def read_into(self, en: Entry, dst: np.ndarray) -> None:
         """Read entry ``en`` into ``dst`` (a uint8 slot run view, at least ``en.nbytes`` bytes)."""
         t0 = time.perf_counter()
@@ -705,16 +719,7 @@ class SidecarReader:
                 self._direct_slot_ok = False
             self.read_into(en, dst)
             return
-        key = (en.layer, en.expert)
-        if key not in self._crc_ok:  # (CRC outside the lock: zlib releases the GIL; the first read only)
-            got = zlib.crc32(out[:en.nbytes]) & 0xFFFFFFFF
-            if got != en.crc32:
-                raise SidecarError(f"{self.path}: entry {en.layer}:{en.expert} (offset {en.offset}, {en.nbytes} bytes): "
-                                   f"CRC32 {got:08x} != manifest {en.crc32:08x} (sidecar corrupt? rebuild it)")
-            with self._lock:
-                if key not in self._crc_ok:
-                    self._crc_ok.add(key)
-                    self.crc_checked += 1
+        self._check_parallel(en, out)
         with self._lock:
             self._direct_slot_ok = True
             self.direct_to_slot += 1

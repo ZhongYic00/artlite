@@ -498,3 +498,27 @@ def test_prefetch_slots_never_evict_demand() -> None:
     pool.prefetch(0, np.array([10, 11, 12, 13], np.int64))
     assert np.array_equal(pool.expert[0][:4], before)  # demand slots untouched
     assert pool.slot[0][13] >= 4  # (the 2-slot prefetch ring kept the newest; no demand slot was touched)
+
+
+def test_prewarm_pinned_through_prefill_settle() -> None:
+    """A prewarmed hot set stays pinned through a prefill settle: a visit that uses other experts leaves the
+    prewarmed slots alone (the ring served its misses); the decode's misses still evict by LRU."""
+    E, C = 16, 4
+    pool = Recorded(C=C, E=E, layers=(0,))
+    pool.prewarm({0: [5, 3, 7]})
+    assert pool.prewarm_pinned == {0}
+    # (a prefill visit with experts that the slots do not hold: _settle must not replace the pinned hot set)
+    pool.prefill_s = 0
+    pool.expert_pinned = pool.expert[0].copy()
+    # emulate a routing of expert 1 (counts) with a pending _Visit: set slots via _settle's expectation
+    # (done through serve: the prewarm is pinned, so a miss goes into a non-pinned slot? pinned blocks _settle only)
+    pool.serve(0, np.array([1]))
+    assert 1 in pool.expert[0]  # (serve evicts the least recent slot: one prewarmed slot holds 1 now)
+    # the prefill settle test: pinned layers' _settle returns without change
+    from artlite.moe.pool import _Visit
+    v = _Visit(L=0, at=np.zeros(E, np.int64), counts=np.zeros(E, np.int64), packs=[], fills=0)
+    v.counts[2] = 1
+    pool._pending[0] = v
+    before = pool.expert[0].copy()
+    pool._settle(0)
+    assert np.array_equal(pool.expert[0], before)  # (unchanged by the pinned settle)

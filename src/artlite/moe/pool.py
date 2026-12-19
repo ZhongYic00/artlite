@@ -117,6 +117,7 @@ class ExpertPool:
         self.prefetch_slots = max(0, int(prefetch))  # (the last K slots of each layer: the lookahead's, never demand's)
         self._sidecar_pool: ThreadPoolExecutor | None = None
         self.demand_C = {L: max(1, self.layer_C[L] - self.prefetch_slots) for L in self.layers}
+        self.prewarm_pinned: set[int] = set()  # (layers whose prewarmed hot set stays pinned through prefill settle)
         self.ring = max(self.E - c for c in self.layer_C.values())  # (a ring half: the most experts a visit packs)
         self.first = {L: next(r for r in image.slabs if r.layer == L) for L in self.layers}  # (a layer's slab base)
         self.expert = {L: np.full(self.layer_C[L], -1, np.int64) for L in self.layers}  # (a slot's expert, -1: empty)
@@ -384,6 +385,7 @@ class ExpertPool:
             self.last[L][n:] = 0
             self.pack(L, [(e, self.slot_at(L, s)) for s, e in enumerate(seen[:n])], release=False)
             self.prewarmed += n
+            self.prewarm_pinned.add(L)
         self.prefill_s += time.perf_counter() - t0
 
     # ------------------------------------------------------------------
@@ -508,6 +510,8 @@ class ExpertPool:
         then the least recently used); the slots' clocks follow the counts (the most used, the most recent)."""
         v = self._pending.pop(k)
         L, at, counts = v.L, v.at, v.counts
+        if L in self.prewarm_pinned:  # (a prewarmed hot set stays pinned through prefill; the ring serves the misses)
+            return
         slot, expert, last = self.slot[L], self.expert[L], self.last[L]
         C = self.demand_C[L] if self.prefetch_slots > 0 else len(expert)
         used = np.flatnonzero(counts > 0)
