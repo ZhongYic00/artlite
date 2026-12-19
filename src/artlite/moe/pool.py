@@ -140,6 +140,8 @@ class ExpertPool:
         self.demand_slot_boundary = self.demand_C
         self.prefetch_s = 0.0
         self.prefetch_reused = 0  # (predicted experts that a demand found resident)
+        self.prefetch_hits = 0  # (predicted experts actually packed by prefetch and later used by demand)
+        self._pf_packed: dict[int, set[int]] = {}
         self.momentum_applied = 0  # (lookahead predictions with a logit-residual momentum term)
         self.wn_experts = self.wn_ranges = self.wn_bytes = 0  # (the lookahead's MADV_WILLNEED hints)
         self.wn_s = 0.0
@@ -345,6 +347,7 @@ class ExpertPool:
             if miss:
                 self.prefetch_misses += len(miss)
                 self.layer_prefetch_misses[L] += len(miss)
+                self._pf_packed.setdefault(L, set()).update(int(e) for e, _ in miss)
                 self.prefetch_s += self.pack(L, [(e, self.slot_at(L, s)) for e, s in miss], release=False)
             return time.perf_counter() - t0
         miss = np.empty((self.layer_C[L], 2), np.int64)  # (a local buffer: ``serve``'s is the demand's)
@@ -560,7 +563,8 @@ class ExpertPool:
                f"slots in {self.prefill_s:.2f} s, waited for {self.wait_s:.2f} s")
         if self.prefetched:
             out += (f"; lookahead {self.prefetched} predicted, {self.prefetch_misses} packed, "
-                    f"{self.prefetch_reused} reused by demand in {self.prefetch_s:.2f} s")
+                    f"{self.prefetch_reused} reused by demand, {self.prefetch_hits} packed hits in "
+                    f"{self.prefetch_s:.2f} s")
         if self.momentum_applied:
             out += f"; momentum {self.momentum_applied} lookahead residuals"
         if self.wn_experts:
@@ -666,6 +670,8 @@ class Cuts:
             elif self._pf_ema_hit < 0.80:
                 self._pf_paused = False
         used = pool.expert[L][pool.last[L] == clock]  # (the experts this cut served: the slots at its clock)
+        if (packed := pool._pf_packed.pop(L, None)) is not None and packed:
+            pool.prefetch_hits += len(packed & {int(e) for e in used})
         if (pred := self._predicted_ids.pop(L, None)) is not None and pred.size:
             pool.prefetch_reused += int(np.isin(used, pred).sum())
         if self._trace_path:
