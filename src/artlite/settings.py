@@ -233,6 +233,11 @@ MOE_NATIVE_BATCH = _declare(
     "MOE_NATIVE_BATCH", "flag", ON, "the MoE sidecar's direct-to-slot reads go as one native ``_native.FileReads`` "
     "batch per pack (O_DIRECT straight into the aligned slot BO, one sfence); off: the Python thread pool of "
     "``SidecarReader.read_into_direct``", _off_when_zero)
+MOE_NATIVE_SYNC_MB = _declare(
+    "MOE_NATIVE_SYNC_MB", "int", "0", "the largest native direct batch (MB) the MoE sidecar reads on the calling "
+    "thread (``FileReads.read_sync``: no worker wake-up); 0 (the default): every batch over the threads "
+    "(``FileReads.read``). Measured on the Qwen4 sidecar: the sync path is 50-70% slower on decode packs (the "
+    "threads overlap an expert's 1 MB pieces), kept for experiments", _integer("ARTLITE_MOE_NATIVE_SYNC_MB", 0))
 VERIFY_TXN = _declare(
     "VERIFY_TXN", "flag", OFF, "check every host-built transaction where it is built or loaded (``txn.verify``: "
     "AxQoS 0, valid BDs, token controllers, the shim channels' queues; the tests turn it on)", _on_when_one)

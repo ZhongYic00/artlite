@@ -644,3 +644,96 @@ def test_pack_uses_native_batch_when_direct_aligned(tmp_path: object, monkeypatc
     assert r.native_batches == 1 and r.hits == 3 and r.crc_checked == 3 and pool.sidecar_hits == 3
     assert (pool.out[24576:32768] == 0x5A).all()  # (the fourth, unused run untouched)
     pool.close()
+
+
+def test_file_reads_read_sync_matches_read(tmp_path: object) -> None:
+    """``_native.FileReads.read_sync`` reads the same ranges as ``read`` (on the calling thread) and enforces the same
+    alignment / bounds rules."""
+    from artlite import _native
+
+    path = str(tmp_path) + "/fr.bin"
+    data = np.arange(3 * 8192, dtype=np.uint8)  # 3 chunks of 8192 bytes
+    with open(path, "wb") as f:
+        f.write(data.tobytes())
+    A = _native.FileReads.ALIGN
+    fr = _native.FileReads([path], True, 4)
+    if not fr.direct:
+        pytest.skip("O_DIRECT not accepted here")
+    out_sync = _aligned_out(3, 8192)
+    out_async = _aligned_out(3, 8192)
+    reads = np.array([[0, 0, 8192, 0], [0, 8192, 8192, 8192], [0, 16384, 8192, 16384]], np.int64)
+    fr.read_sync(out_sync, reads)
+    fr.read(out_async, reads)
+    assert np.array_equal(out_sync, out_async) and np.array_equal(out_sync, data)
+    with pytest.raises(_native.Error):  # (an unaligned offset: the same rule as read)
+        fr.read_sync(out_sync, np.array([[0, 1, 4096, 0]], np.int64))
+    with pytest.raises(_native.Error):  # (past the end of the file)
+        fr.read_sync(out_sync, np.array([[0, A * 6, A, 0]], np.int64))
+
+
+def test_read_batch_sync_path_and_threshold(tmp_path: object, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A small batch (<= 16 entries and <= ARTLITE_MOE_NATIVE_SYNC_MB) goes through ``read_sync`` on the calling
+    thread; a larger one through ``read``; both read the entries' bytes, count in ``native_sync_batches`` and
+    ``native_batches``; ``MOE_NATIVE_SYNC_MB=0`` sends the small batch over the threads too."""
+    if not getattr(os, "O_DIRECT", 0):
+        pytest.skip("no O_DIRECT on this platform")
+    path, ents, payload = _aligned_sidecar(tmp_path, 4)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECT)
+        os.close(fd)
+    except OSError:
+        pytest.skip("O_DIRECT not supported here")
+    sc_obj = SimpleNamespace(sidecar=path, size=len(payload), entries={(0, e.expert): e for e in ents})
+    rd = SidecarReader(sc_obj, direct=True)
+    if not rd.direct:
+        pytest.skip(f"O_DIRECT latched: {rd.direct_reason}")
+    monkeypatch.setenv("ARTLITE_MOE_NATIVE_SYNC_MB", "24")
+    out = _aligned_out(4)
+    items = [(e, out[i * 4096:(i + 1) * 4096]) for i, e in enumerate(ents)]
+    rd.read_batch(items, out)
+    assert np.array_equal(out, np.frombuffer(payload, np.uint8))
+    assert rd.native_batches == 1 and rd.native_sync_batches == 1 and rd.native_bytes == 4 * 4096
+    assert "sync)" in rd.stats()
+    # (an over-threshold batch: 4 * 4096 = 16 KB > 0 MB: the worker threads)
+    monkeypatch.setenv("ARTLITE_MOE_NATIVE_SYNC_MB", "0")
+    out2 = _aligned_out(4)
+    items2 = [(e, out2[i * 4096:(i + 1) * 4096]) for i, e in enumerate(ents)]
+    rd.read_batch(items2, out2)
+    assert np.array_equal(out2, np.frombuffer(payload, np.uint8))
+    assert rd.native_batches == 2 and rd.native_sync_batches == 1
+    rd.close()
+
+
+def test_pack_small_batch_uses_sync(tmp_path: object, monkeypatch: pytest.MonkeyPatch) -> None:
+    """``ExpertPool.pack`` with aligned slots and a small batch takes the sync native read (no Python pool)."""
+    if not getattr(os, "O_DIRECT", 0):
+        pytest.skip("no O_DIRECT on this platform")
+    img = BigImage()
+    g = _model(tmp_path)
+    lay = S.layout_of_image(img)
+    out = os.path.join(str(tmp_path), "big2.bin")
+    man = os.path.join(str(tmp_path), "big2.json")
+    S._write_sidecar(img, lay, {0: [1, 2]}, out=out, manifest=man, files=S.model_files(g),
+                     n_experts=8, slots=4, slot_plan=None)
+    try:
+        fd = os.open(out, os.O_RDONLY | os.O_DIRECT)
+        os.close(fd)
+    except OSError:
+        pytest.skip("O_DIRECT not supported here")
+
+    class APool(P.ExpertPool):
+        def __init__(self, image: FakeImage, gguf: FakeGGUF, **kw: object) -> None:
+            pad = np.full(image.nbytes + RS.ALIGN, 0x5A, np.uint8)
+            a0 = (-pad.ctypes.data) % RS.ALIGN
+            self._pad = pad
+            super().__init__(image, gguf, pad[a0:a0 + image.nbytes], 0, **kw)
+
+    monkeypatch.setenv("ARTLITE_MOE_NATIVE_SYNC_MB", "24")
+    pool = APool(img, g, sidecar=man, direct=True)
+    r = pool.sidecar_reader
+    if not r.direct:
+        pytest.skip(f"O_DIRECT latched: {r.direct_reason}")
+    pool.pack(0, [(1, 0), (2, 8192)], release=False)
+    assert r.native_batches == 1 and r.native_sync_batches == 1
+    assert pool.sidecar_hits == 2 and pool.sidecar_fallback == 0
+    pool.close()

@@ -32,7 +32,7 @@ from typing import Any
 
 import numpy as np
 
-from .. import _native
+from .. import _native, settings
 
 MAGIC = "ALMOESIDECAR"
 VERSION = 1
@@ -477,6 +477,7 @@ class SidecarReader:
         self._native_unavailable = False
         self.native_batches = 0
         self.native_bytes = 0
+        self.native_sync_batches = 0
         self._buf: np.ndarray | None = None  # (the aligned staging buffer, reused under ``_lock``)
         self._lock = threading.Lock()
         self._crc_ok: set[tuple[int, int]] = set()
@@ -785,15 +786,19 @@ class SidecarReader:
         if fr is None:
             return False
         t0 = time.perf_counter()
+        nbytes = sum(en.nbytes for en, _ in items)
+        sync = n <= 16 and nbytes <= settings.MOE_NATIVE_SYNC_MB.get() * (1 << 20)
         try:
-            fr.read(out, reads)
+            if sync:  # (a decode step's few experts: the caller's own thread, no worker wake-up)
+                fr.read_sync(out, reads)
+            else:
+                fr.read(out, reads)
         except Exception:  # noqa: BLE001 (a read error: nothing latched, the per-entry path retries and decides)
             return False
         for en, dst in items:
             self._check(en, dst[:en.nbytes])  # (the CRC once; a mismatch raises, like the per-entry path)
         _native.sfence()  # (the NPU reads these slots next)
         t1 = time.perf_counter()
-        nbytes = sum(en.nbytes for en, _ in items)
         with self._lock:
             self._direct_slot_ok = True
             self.direct_to_slot += n
@@ -801,6 +806,8 @@ class SidecarReader:
             self.dio_bytes += nbytes
             self.native_batches += 1
             self.native_bytes += nbytes
+            if sync:
+                self.native_sync_batches += 1
             self.hits += n
             self.bytes += nbytes
             self.s += t1 - t0
@@ -826,7 +833,8 @@ class SidecarReader:
                 if self.direct_to_slot:
                     out += f", direct-to-slot {self.direct_to_slot}"
                 if self.native_batches:
-                    out += f" (native batches {self.native_batches}, {self.native_bytes / 1e6:.1f} MB)"
+                    out += (f" (native batches {self.native_batches}, {self.native_bytes / 1e6:.1f} MB, "
+                            f"{self.native_sync_batches} sync)")
             else:
                 out += f"; O_DIRECT failed, buffered fallback ({self.direct_reason})"
         else:

@@ -129,6 +129,38 @@ struct FileReads::Impl {
     }
     return got;
   }
+
+  struct Piece {
+    const File* f;
+    uint64_t offset;
+    size_t bytes, need;
+    uint8_t* dst;
+  };
+
+  /// The pieces of `reads` (each a Read of at most 1 MB), checked: a direct read's offset, bytes and dst multiples
+  /// of 4096, every read inside its file but a file's last bytes.
+  std::vector<Piece> pieces_of(std::span<const Read> reads) const {
+    std::vector<Piece> pieces;
+    for (const Read& r : reads) {
+      if (r.file >= files.size()) throw Error(std::format("FileReads: file {} of {}", r.file, files.size()));
+      const File& f = files[r.file];
+      if (f.direct && (r.offset % kAlign || r.bytes % kAlign || reinterpret_cast<uintptr_t>(r.dst) % kAlign))
+        throw Error("FileReads: a direct read's offset, length and buffer are multiples of 4096");
+      if (r.offset > f.size || (r.bytes > f.size - r.offset && r.bytes - (f.size - r.offset) >= kAlign))
+        throw Error(std::format("FileReads: {} bytes at {} past the end of a file of {}", r.bytes, r.offset, f.size));
+      for (size_t d = 0; d < r.bytes; d += kPiece) {
+        const size_t b = std::min(kPiece, r.bytes - d);
+        pieces.push_back({&f, r.offset + d, b, static_cast<size_t>(std::min<uint64_t>(b, f.size - (r.offset + d))),
+                          r.dst + d});
+      }
+    }
+    return pieces;
+  }
+
+  void do_piece(const Piece& p) const {
+    if (read_at(*p.f, p.dst, p.bytes, p.offset) < p.need)
+      throw Error(std::format("FileReads: a short read of {} bytes at {}", p.bytes, p.offset));
+  }
 };
 
 FileReads::FileReads(const std::vector<std::string>& paths, bool direct, unsigned threads) : impl_(new Impl) {
@@ -197,31 +229,14 @@ bool FileReads::direct() const { return impl_->direct; }
 
 void FileReads::read(std::span<const Read> reads) {
   Impl& im = *impl_;
-  struct Piece {
-    const Impl::File* f;
-    uint64_t offset;
-    size_t bytes, need;
-    uint8_t* dst;
-  };
-  std::vector<Piece> pieces;
-  for (const Read& r : reads) {
-    if (r.file >= im.files.size()) throw Error(std::format("FileReads: file {} of {}", r.file, im.files.size()));
-    const Impl::File& f = im.files[r.file];
-    if (f.direct && (r.offset % kAlign || r.bytes % kAlign || reinterpret_cast<uintptr_t>(r.dst) % kAlign))
-      throw Error("FileReads: a direct read's offset, length and buffer are multiples of 4096");
-    if (r.offset > f.size || (r.bytes > f.size - r.offset && r.bytes - (f.size - r.offset) >= kAlign))
-      throw Error(std::format("FileReads: {} bytes at {} past the end of a file of {}", r.bytes, r.offset, f.size));
-    for (size_t d = 0; d < r.bytes; d += kPiece) {
-      const size_t b = std::min(kPiece, r.bytes - d);
-      pieces.push_back({&f, r.offset + d, b, static_cast<size_t>(std::min<uint64_t>(b, f.size - (r.offset + d))),
-                        r.dst + d});
-    }
-  }
-  im.run(pieces.size(), [&](size_t i) {
-    const Piece& p = pieces[i];
-    if (im.read_at(*p.f, p.dst, p.bytes, p.offset) < p.need)
-      throw Error(std::format("FileReads: a short read of {} bytes at {}", p.bytes, p.offset));
-  });
+  const std::vector<Impl::Piece> pieces = im.pieces_of(reads);
+  im.run(pieces.size(), [&](size_t i) { im.do_piece(pieces[i]); });
+}
+
+void FileReads::read_sync(std::span<const Read> reads) {
+  Impl& im = *impl_;
+  const std::vector<Impl::Piece> pieces = im.pieces_of(reads);
+  for (const Impl::Piece& p : pieces) im.do_piece(p);
 }
 
 void FileReads::read_rows(uint32_t file, uint64_t base, uint64_t stride, size_t row_bytes,
