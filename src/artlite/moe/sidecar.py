@@ -682,6 +682,36 @@ class SidecarReader:
             self.merged_runs += 1
             i += len(jets)
 
+    def read_into_direct(self, en: Entry, dst: np.ndarray) -> None:
+        """A direct-to-slot read that may run in parallel with other slots' reads (no shared staging buffer): O_DIRECT
+        preadv straight into the aligned slot BO; falls back to the locked ``read_into`` (staging + copy) when the
+        probe refuses or the slot is not aligned."""
+        if not (self.direct and self._dfd >= 0 and self._direct_slot_ok is not False):
+            self.read_into(en, dst)
+            return
+        if dst.shape[0] < en.nbytes:
+            raise SidecarError(f"slot run of {dst.shape[0]} bytes < entry {en.layer}:{en.expert}'s {en.nbytes}")
+        out = dst[:en.nbytes]
+        n = _align_up(en.nbytes)
+        if int(out.ctypes.data) % ALIGN or n % ALIGN or en.offset + n > self.sidecar.size:
+            self.read_into(en, dst)
+            return
+        t0 = time.perf_counter()
+        try:
+            self._pread_all(self._dfd, memoryview(out[:n]).cast("B"), en.offset)
+        except OSError:
+            with self._lock:
+                self._direct_slot_ok = False
+            self.read_into(en, dst)
+            return
+        with self._lock:
+            self._direct_slot_ok = True
+            self.direct_to_slot += 1
+            self.dio_reads += 1
+            self.dio_bytes += en.nbytes
+            self._check(en, out)
+            self._done(en, t0)
+
     def _done(self, en: Entry, t0: float) -> None:
         self.hits += 1
         self.bytes += en.nbytes

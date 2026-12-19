@@ -485,3 +485,16 @@ def test_prefetch_is_a_hint() -> None:
     cuts._jobs[3] = f
     cuts._wait(3)
     assert cuts._prefetch_error and "disk gone" in cuts._prefetch_error and 3 not in cuts._jobs
+
+
+def test_prefetch_slots_never_evict_demand() -> None:
+    """With prefetch_slots K > 0, prefetch() puts predicted experts only in the K extra slots (C .. C+K-1); the
+    demand experts already in slots 0 .. C-1 are never evicted by a lookahead."""
+    pool = Recorded(C=6, E=16, layers=(0,))
+    pool.prefetch_slots = 2
+    pool.demand_C = {0: 4}
+    pool.serve(0, np.array([1, 2, 3]))  # (demand slots 0..2)
+    before = pool.expert[0][:4].copy()
+    pool.prefetch(0, np.array([10, 11, 12, 13], np.int64))
+    assert np.array_equal(pool.expert[0][:4], before)  # demand slots untouched
+    assert pool.slot[0][13] >= 4  # (the 2-slot prefetch ring kept the newest; no demand slot was touched)

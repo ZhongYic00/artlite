@@ -609,7 +609,7 @@ class QwenOverlay(ParoSteps, ModelOverlay):
                                  f"{self.SLOTS} tokens' experts), not {min(sizes)}")
             self.expert_pool = ExpertPool(self.image, self.gguf, self.dev.view("W"), self.dev.address("W"),
                                           threads=self.io_threads, sidecar=self.sidecar, direct=self.direct,
-                                          drop=self.sidecar_drop)
+                                          drop=self.sidecar_drop, prefetch=self.prefetch)
             if self.prewarm:
                 import json
                 try:

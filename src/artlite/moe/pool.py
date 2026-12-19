@@ -87,7 +87,8 @@ class ExpertPool:
     address): which expert each slot holds, an LRU clock per slot, the packs."""
 
     def __init__(self, image: Any, gguf: GGUFFile, out: np.ndarray, base: int, *, threads: int = 0,
-                 sidecar: str | Sidecar | None = None, direct: bool = False, drop: bool = False, merge: int = 4):
+                 sidecar: str | Sidecar | None = None, direct: bool = False, drop: bool = False, merge: int = 4,
+                 prefetch: int = 0):
         assert image.pool > 0 and image.slabs, "an image of an expert pool"
         self.img, self.gguf, self.out, self.base = image, gguf, out, base
         self.merge = int(merge)
@@ -113,6 +114,9 @@ class ExpertPool:
         self.layers = list(dict.fromkeys(r.layer for r in image.slabs))
         self.layer_C = {L: (image.pool_of(L) if hasattr(image, "pool_of") else image.pool) for L in self.layers}
         self.C = max(self.layer_C.values())  # (the largest layer's slots: the shared miss buffer)
+        self.prefetch_slots = max(0, int(prefetch))  # (the last K slots of each layer: the lookahead's, never demand's)
+        self._sidecar_pool: ThreadPoolExecutor | None = None
+        self.demand_C = {L: max(1, self.layer_C[L] - self.prefetch_slots) for L in self.layers}
         self.ring = max(self.E - c for c in self.layer_C.values())  # (a ring half: the most experts a visit packs)
         self.first = {L: next(r for r in image.slabs if r.layer == L) for L in self.layers}  # (a layer's slab base)
         self.expert = {L: np.full(self.layer_C[L], -1, np.int64) for L in self.layers}  # (a slot's expert, -1: empty)
@@ -131,6 +135,8 @@ class ExpertPool:
         self.uses = self.misses = self.staged = self.slotted = 0
         self.decode_s = self.prefill_s = self.wait_s = 0.0
         self.prefetched = self.prefetch_misses = 0  # (the decode's lookahead: experts predicted, misses packed)
+        self.prefetch_evicted_demand = 0  # (with prefetch slots: never >0, for tests)
+        self.demand_slot_boundary = self.demand_C
         self.prefetch_s = 0.0
         self.prefetch_reused = 0  # (predicted experts that a demand found resident)
         self.wn_experts = self.wn_ranges = self.wn_bytes = 0  # (the lookahead's MADV_WILLNEED hints)
@@ -177,11 +183,20 @@ class ExpertPool:
                 t1 = time.perf_counter()
                 items = [(self.sidecar.entries[(L, e)], self.out[at:at + self.sidecar.entries[(L, e)].nbytes])
                          for e, at in hit]
-                if hasattr(self.sidecar_reader, "read_many"):
-                    self.sidecar_reader.read_many(items, merge=self.merge)
+                r = self.sidecar_reader
+                if (len(items) > 1 and getattr(r, "direct", False)
+                        and (r._direct_slot_ok is not False)):
+                    # (direct-to-slot: the reads are independent slots; O_DIRECT preadv runs in the IO pool)
+                    if self._sidecar_pool is None:
+                        self._sidecar_pool = ThreadPoolExecutor(max_workers=max(1, min(8, self.threads)))
+                    futs = [self._sidecar_pool.submit(r.read_into_direct, en, dst) for en, dst in items]
+                    for f in futs:
+                        f.result()
+                elif hasattr(r, "read_many"):
+                    r.read_many(items, merge=self.merge)
                 else:
                     for en, dst in items:
-                        self.sidecar_reader.read_into(en, dst)
+                        r.read_into(en, dst)
                 self.sidecar_s += time.perf_counter() - t1
             self.sidecar_hits += len(hit)
             self.sidecar_fallback += len(experts) - len(hit)
@@ -199,7 +214,10 @@ class ExpertPool:
         return time.perf_counter() - t0
 
     def close(self) -> None:
-        """Close the sidecar reader's descriptors (if any)."""
+        """Close the sidecar reader's descriptors (and the parallel read pool, if any)."""
+        if self._sidecar_pool is not None:
+            self._sidecar_pool.shutdown(wait=False)
+            self._sidecar_pool = None
         if self.sidecar_reader is not None:
             self.sidecar_reader.close()
 
@@ -290,12 +308,43 @@ class ExpertPool:
 
     def prefetch(self, L: int, experts: np.ndarray) -> float:
         """Pack layer L's predicted experts (distinct ids) into its slots, as ``serve`` does for the demand but without
-        counting as a use; a later demand that finds them resident does not pack them again."""
+        counting as a use; a later demand that finds them resident does not pack them again. With ``prefetch_slots``
+        K > 0 the predicted experts go only into the layer's K extra slots (C .. C+K-1), so a lookahead never evicts a
+        demand expert; the demand's ``serve`` sees them as residents."""
         if len(experts) == 0:
             return 0.0
         experts = np.sort(np.asarray(experts, np.int64))  # (ascending: a layer's rows of a tensor read in file order)
         t0 = time.perf_counter()
         self.clock += 1
+        if self.prefetch_slots > 0:
+            slot, expert, last = self.slot[L], self.expert[L], self.last[L]
+            C = self.demand_C[L]
+            K = self.layer_C[L] - C
+            ids = np.unique(experts)
+            ids = ids[(ids >= 0) & (ids < self.E)]
+            miss: list[tuple[int, int]] = []
+            for e in ids:
+                e = int(e)
+                if slot[e] >= 0:
+                    continue
+                rel = np.arange(C, C + K, dtype=np.int64)
+                empty = rel[expert[rel] < 0]
+                if empty.size:
+                    j = int(empty[0])
+                else:
+                    j = int(rel[np.argmin(last[rel])])
+                old = int(expert[j])
+                if old >= 0:
+                    slot[old] = -1
+                slot[e], expert[j], last[j] = j, e, self.clock
+                miss.append((e, j))
+            self.prefetched += len(ids)
+            self.layer_prefetch[L] += len(ids)
+            if miss:
+                self.prefetch_misses += len(miss)
+                self.layer_prefetch_misses[L] += len(miss)
+                self.prefetch_s += self.pack(L, [(e, self.slot_at(L, s)) for e, s in miss], release=False)
+            return time.perf_counter() - t0
         miss = np.empty((self.layer_C[L], 2), np.int64)  # (a local buffer: ``serve``'s is the demand's)
         m = _native.moe_pool_serve(np.ascontiguousarray(experts, np.int64), self.slot[L], self.expert[L], self.last[L],
                                    self.clock, miss)
@@ -325,7 +374,7 @@ class ExpertPool:
                     seen.append(e)
             if not seen:
                 continue
-            n = min(len(seen), self.layer_C[L])
+            n = min(len(seen), self.demand_C[L])
             self.slot[L][:] = -1
             self.expert[L][:] = -1
             self.expert[L][:n] = seen[:n]
@@ -460,10 +509,14 @@ class ExpertPool:
         v = self._pending.pop(k)
         L, at, counts = v.L, v.at, v.counts
         slot, expert, last = self.slot[L], self.expert[L], self.last[L]
+        C = self.demand_C[L] if self.prefetch_slots > 0 else len(expert)
         used = np.flatnonzero(counts > 0)
-        want = used[np.lexsort((slot[used] < 0, -counts[used]))][:self.layer_C[L]]  # (stable: equal keys keep the id order)
+        # (the C most used fill the demand slots C; the K extra prefetch slots are never prefill's to evict)
+        want = used[np.lexsort((slot[used] < 0, -counts[used]))][:C]  # (stable: equal keys keep the id order)
         new = want[slot[want] < 0]
-        cand = np.flatnonzero(~np.isin(expert, want))  # (slots of no wanted expert: empty, then least recent)
+        cand = np.flatnonzero(~np.isin(expert[:C], want))  # (demand slots of no wanted expert)
+        if len(cand) < len(new):
+            cand = np.concatenate([cand, np.arange(C, len(expert), dtype=np.int64)])
         free = cand[np.argsort(np.where(expert[cand] >= 0, last[cand], -1), kind="stable")][:len(new)]
         old = expert[free]
         slot[old[old >= 0]] = -1
@@ -549,9 +602,6 @@ class Cuts:
         self._pf_ema_hit = 0.5  # (adaptive lookahead: per-layer demand hit-rate EMA; prefetch only on low hit/early steps)
         self._pf_steps = 0
         self._pf_paused = False
-        # (a full-coverage sidecar already serves every expert's miss from SSD with O_DIRECT: lookahead packing only
-        # adds reads and evicts demand slots; the prewarm handles the hot set)
-        self._pf_off_full_sidecar = bool(getattr(pool.sidecar, "coverage", None) == "all")
         self.S = 1
         self._trace_path = trace
         self._predicted_ids: dict[int, np.ndarray] = {}
@@ -678,7 +728,7 @@ class Cuts:
     def _start_prefetch(self, k: int) -> None:
         """Predict the next MoE layer's experts from this layer's router input x and the next layer's router weights,
         and pack them on the pool's worker while the NPU runs the next part."""
-        if self.prefetch <= 0 or not self.moe_in or self._pf_paused or self._pf_off_full_sidecar:
+        if self.prefetch <= 0 or not self.moe_in or self._pf_paused:
             return
         L = self.layers[k]
         i = self.layers.index(L)
