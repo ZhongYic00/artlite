@@ -573,6 +573,7 @@ class SidecarReader:
                                 self.dio_reads += 1
                                 self.dio_bytes += en.nbytes
                                 self._check(en, out)  # (the CRC first: a mismatch raises; slot is now partial? re-read)
+                                _native.sfence()  # (the NPU reads this slot next)
                                 self._done(en, t0)
                                 return
                         self._pread_all(self._dfd, memoryview(buf).cast("B"), en.offset)
@@ -704,13 +705,23 @@ class SidecarReader:
                 self._direct_slot_ok = False
             self.read_into(en, dst)
             return
+        key = (en.layer, en.expert)
+        if key not in self._crc_ok:  # (CRC outside the lock: zlib releases the GIL; the first read only)
+            got = zlib.crc32(out[:en.nbytes]) & 0xFFFFFFFF
+            if got != en.crc32:
+                raise SidecarError(f"{self.path}: entry {en.layer}:{en.expert} (offset {en.offset}, {en.nbytes} bytes): "
+                                   f"CRC32 {got:08x} != manifest {en.crc32:08x} (sidecar corrupt? rebuild it)")
+            with self._lock:
+                if key not in self._crc_ok:
+                    self._crc_ok.add(key)
+                    self.crc_checked += 1
         with self._lock:
             self._direct_slot_ok = True
             self.direct_to_slot += 1
             self.dio_reads += 1
             self.dio_bytes += en.nbytes
-            self._check(en, out)
             self._done(en, t0)
+        _native.sfence()  # (the NPU reads this slot next)
 
     def _done(self, en: Entry, t0: float) -> None:
         self.hits += 1

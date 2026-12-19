@@ -115,6 +115,8 @@ void bind_pack(nb::module_& m) {
       "iq1_masks: the IQ1_S grid's masks (formats.iq1.grid_masks), which IQ1_S blocks need; item_rows: rows of a work "
       "item at most (0: 2048).");
 
+  m.def("sfence", []() { _mm_sfence(); }, "Store fence: host writes to DRAM (as a direct O_DIRECT preadv into a slot) "
+      "are visible to the device when it reads them.");
   m.def(
       "stream_copy",
       [](Array<uint8_t> out, const std::vector<std::pair<size_t, Array<const uint8_t>>>& pieces) {
