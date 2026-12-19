@@ -59,6 +59,10 @@ from ..operators.design import COLS
 from . import route as MR
 from .sidecar import Sidecar, SidecarReader, load_sidecar
 
+# the sidecar's direct-to-slot batch reads through the native FileReads (ARTLITE_MOE_NATIVE_BATCH=0: the Python
+# ThreadPoolExecutor of read_into_direct).
+NATIVE_BATCH = os.environ.get("ARTLITE_MOE_NATIVE_BATCH", "1") not in ("0", "false", "no")
+
 # a miss's pack: one expert's tiles (1.78 MB of UD-IQ4_XS) in items of 64 rows on up to 12 threads, one a core
 # (Strix Halo: ~0.17 ms from the page cache; 8 threads of 128 rows ~0.22)
 PACK_THREADS, PACK_ROWS = max(1, min(12, (os.cpu_count() or 2) // 2)), 64
@@ -195,7 +199,7 @@ class ExpertPool:
                         and (r._direct_slot_ok is not False)):
                     # (direct-to-slot: one native FileReads batch straight into the slots, then one sfence; the
                     # Python IO pool only when the batch cannot take the slots, e.g. unaligned runs)
-                    batch = getattr(r, "read_batch", None)
+                    batch = getattr(r, "read_batch", None) if NATIVE_BATCH else None
                     if not (batch is not None and batch(items, self.out)):
                         if self._sidecar_pool is None:
                             self._sidecar_pool = ThreadPoolExecutor(max_workers=max(1, min(8, self.threads)))
