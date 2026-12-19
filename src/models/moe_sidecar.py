@@ -87,6 +87,7 @@ def _write_sidecar(
     general_name: str = "",
     split_count: int = 1,
     entry_bytes: dict[int, int] | None = None,
+    coverage: str = "slots",
 ) -> dict[str, Any]:
     """Write the sidecar binary and manifest for ``plans`` (validated ``{layer: [expert ids]}``) of a slot layout.
     ``entry_bytes``: per layer the entry's bytes (default: the layout's ``run_bytes``: the slot-shaped run)."""
@@ -135,6 +136,7 @@ def _write_sidecar(
                    "run_bytes": {str(L): int(n) for L, n in lay.run_bytes.items()},
                    "layers": {str(L): lay.layer_dict(L) for L in layers}},
         "n_experts": int(n_experts), "layers": [int(L) for L in layers],
+        "coverage": coverage,
         "count": len(entries), "entries_bytes": int(os.path.getsize(out)),
         "entries": entries,
         "pack_digest": pack_digest(image),
@@ -169,6 +171,7 @@ def build(
     extra_d: list[str] | None = None,
     force: bool = False,
     progress: Any = None,
+    coverage: str = "slots",
 ) -> dict[str, Any]:
     """Bake the sidecar: the hot experts of every MoE layer (``experts``: ``{layer: [expert ids]}``, ranked, deduped
     and valid ids only, at most the layer's slots; ``None``: the first ``slots`` experts of every layer) into ``out``
@@ -201,9 +204,22 @@ def build(
         c = lay.slots[L]
         if not 0 < c < E:
             raise ValueError(f"layer {L}: slots {c} must be in 1 .. {E - 1} (an expert pool)")
-    # (the hot set per layer: ranked, deduped, valid ids, at most slots[L])
+    if coverage not in ("slots", "all"):
+        raise ValueError(f"--coverage {coverage!r} is not 'slots' or 'all'")
+    # (the hot set per layer: ranked, deduped, valid ids, at most slots[L] (coverage slots) or every expert (all))
     plans: dict[int, list[int]] = {}
-    if experts is None:
+    if coverage == "all":
+        for L in layers:
+            ids = list(experts.get(L, [])) if experts is not None else []
+            seen: list[int] = []
+            for e in ids:
+                if 0 <= e < E and e not in seen:
+                    seen.append(e)
+            for e in range(E):  # (the file's order first, then the remaining experts by id)
+                if e not in seen:
+                    seen.append(e)
+            plans[L] = seen
+    elif experts is None:
         for L in layers:
             plans[L] = list(range(min(E, lay.slots[L])))
     else:
@@ -216,7 +232,7 @@ def build(
                     seen.append(e)
             if len(seen) > lay.slots[L]:
                 raise ValueError(f"--experts-file: layer {L}: {len(seen)} experts > {lay.slots[L]} slots "
-                                 f"(drop experts or raise the slots)")
+                                 f"(drop experts or raise the slots; or --coverage all)")
             plans[L] = seen
         for L in layers:  # (layers the file does not mention: no hot experts, nothing baked)
             plans.setdefault(L, [])
@@ -231,7 +247,7 @@ def build(
                           slot_plan={int(L): int(c) for L, c in slot_plan.items()} if slot_plan else None,
                           threads=threads, force=force, progress=progress, release=release, model_path=model,
                           general_name=str(gguf.meta.get("general.name", "")),
-                          split_count=int(gguf.meta.get("split.count", 1)))
+                          split_count=int(gguf.meta.get("split.count", 1)), coverage=coverage)
 
 
 def _spot_pairs(m: dict[str, Any], n: int, seed: int = 0) -> list[tuple[int, int]]:
@@ -366,6 +382,9 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument("--out", required=True, help="the sidecar binary")
     b.add_argument("--manifest", required=True, help="the sidecar's JSON manifest")
     b.add_argument("--experts-file", help="JSON {layer: [expert ids]} (hot experts, --moe-prewarm's shape)")
+    b.add_argument("--coverage", choices=("slots", "all"), default="slots",
+                   help="slots: at most the pool's slots a layer (hot head); all: every expert of every layer "
+                   "(full sidecar; with --experts-file it ranks those first)")
     b.add_argument("--n-experts", type=int, help="the model's experts (checked against the GGUF)")
     b.add_argument("--threads", type=int, default=0, help="pack threads (0: the packer's default)")
     b.add_argument("--force", action="store_true", help="overwrite an existing sidecar/manifest")
@@ -394,7 +413,7 @@ def main(argv: list[str] | None = None) -> int:
 
         m = build(a.model, out=a.out, manifest=a.manifest, slots=a.slots, slot_plan=plan, experts=experts,
                   n_experts=a.n_experts, threads=a.threads, extra_d=a.extra, force=a.force,
-                  progress=done if sys.stderr.isatty() else None)
+                  progress=done if sys.stderr.isatty() else None, coverage=a.coverage)
         print(f"built {a.manifest}: {m['count']} entries, {m['entries_bytes']} bytes", file=sys.stderr)
         return 0
     if a.cmd == "inspect":

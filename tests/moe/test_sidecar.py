@@ -15,6 +15,7 @@ import pytest
 
 from artlite.gguf_model import GGUFFile
 from artlite.model_config import QwenConfig, qwen4_gguf
+from artlite.moe import sidecar as RS
 from models import moe_sidecar as S
 from models.qwen35.image import QwenImage
 
@@ -289,3 +290,27 @@ def test_sidecar_matches_pool_slot(tmp_path: object, monkeypatch: pytest.MonkeyP
     assert np.array_equal(np.frombuffer(got, np.uint8), want)
     assert ent["crc32"] == zlib.crc32(want) & 0xFFFFFFFF
     assert S.verify(str(tmp_path) + "/q.json", full=True)["ok"]
+
+
+def test_full_coverage_allows_more_entries_than_slots(tmp_path: object, monkeypatch: pytest.MonkeyPatch) -> None:
+    """``coverage='all'`` bakes every expert of every layer even when the pool has fewer slots (cold experts are the
+    misses the sidecar is for); the manifest and runtime accept entries > slots, while coverage='slots' keeps the cap."""
+    monkeypatch.setattr(S, "_pack_tiles", fake_pack_tiles)
+    lay = _layout()
+    out, man = str(tmp_path) + "/a.bin", str(tmp_path) + "/a.json"
+    m = S._write_sidecar(FakeImage(), lay, {L: list(range(8)) for L in lay.layers}, out=out, manifest=man,
+                         files=[{"name": "m.gguf", "size": 1}], n_experts=8, slots=4, slot_plan=None,
+                         coverage="all")
+    assert m["coverage"] == "all" and m["count"] == 24
+    assert S.load_manifest(man)["coverage"] == "all"
+    RS.check_layout(m, FakeImage())
+    assert S.verify(man, full=True)["checked"] == 24
+    # (the same entries with coverage slots are refused by the manifest cap)
+    m2 = json.loads(json.dumps(m))
+    m2["coverage"] = "slots"
+    m2["digest"] = S.manifest_digest(m2)
+    bad = man + ".bad"
+    with open(bad, "w") as f:
+        json.dump(m2, f)
+    with pytest.raises(ValueError, match="more entries"):
+        S.load_manifest(bad)

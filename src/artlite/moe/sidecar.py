@@ -221,12 +221,20 @@ def load_manifest(path: str, *, sidecar: str | None = None) -> dict[str, Any]:
         seen_layers[L] = seen_layers.get(L, 0) + 1
     if m.get("layers") is not None and any(L not in [int(x) for x in m["layers"]] for L in seen_layers):
         raise ValueError(f"{path}: entries in layers {sorted(seen_layers)} not in the image's {m['layers']}")
-    if m["layout"].get("slot_plan") is not None:
-        for L, c in m["layout"]["slot_plan"].items():
-            if L in {str(x) for x in seen_layers} and seen_layers[int(L)] > int(c):
-                raise ValueError(f"{path}: layer {L}: more entries than slots {c}")
-    if m["layout"].get("slots") and any(n > int(m["layout"]["slots"]) for n in seen_layers.values()):
-        raise ValueError(f"{path}: more entries in a layer than slots {m['layout']['slots']}")
+    coverage = m.get("coverage", "slots")  # ("slots": at most slots[L] entries a layer; "all": every expert, any slots)
+    if coverage not in ("slots", "all"):
+        raise ValueError(f"{path}: coverage {coverage!r} is not 'slots' or 'all'")
+    if coverage == "all":
+        cap = int(m.get("n_experts") or 0)
+        if cap and any(n > cap for n in seen_layers.values()):
+            raise ValueError(f"{path}: more entries in a layer than the model's {cap} experts")
+    else:
+        if m["layout"].get("slot_plan") is not None:
+            for L, c in m["layout"]["slot_plan"].items():
+                if L in {str(x) for x in seen_layers} and seen_layers[int(L)] > int(c):
+                    raise ValueError(f"{path}: layer {L}: more entries than slots {c}")
+        if m["layout"].get("slots") and any(n > int(m["layout"]["slots"]) for n in seen_layers.values()):
+            raise ValueError(f"{path}: more entries in a layer than slots {m['layout']['slots']}")
     if int(m.get("count", len(entries))) != len(entries):
         raise ValueError(f"{path}: count {m.get('count')} != {len(entries)} entries")
     if "digest" in m and m["digest"] != manifest_digest(m):
@@ -300,9 +308,10 @@ def check_layout(m: dict[str, Any], image: Any) -> None:
         if E and not 0 <= e < E:
             raise ValueError(f"sidecar manifest: entry {L}:{e}: expert id out of the image's 0 .. {E - 1}")
         per_layer[L] = per_layer.get(L, 0) + 1
-    for L, k in per_layer.items():
-        if k > want.slots[L]:
-            raise ValueError(f"sidecar manifest: layer {L}: more entries ({k}) than the image's slots {want.slots[L]}")
+    if m.get("coverage", "slots") != "all":
+        for L, k in per_layer.items():
+            if k > want.slots[L]:
+                raise ValueError(f"sidecar manifest: layer {L}: more entries ({k}) than the image's slots {want.slots[L]}")
 
 
 def _sidecar_path(m: dict[str, Any], manifest_path: str, sidecar: str | None = None) -> str:
