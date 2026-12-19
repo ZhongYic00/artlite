@@ -260,6 +260,7 @@ def check_layout(m: dict[str, Any], image: Any) -> None:
         raise ValueError(f"sidecar manifest: layout kind {None if not isinstance(lay, dict) else lay.get('kind')!r} "
                          f"is not 'pool-slots'")
     want = layout_of_image(image)
+    coverage = m.get("coverage", "slots")
     mlayers = lay.get("layers")
     if not isinstance(mlayers, dict):
         raise TypeError("sidecar manifest: layout.layers is missing or not a JSON object")
@@ -275,7 +276,7 @@ def check_layout(m: dict[str, Any], image: Any) -> None:
         ml = mlayers.get(str(L))
         if not isinstance(ml, dict):
             raise TypeError(f"sidecar manifest: layer {L} is missing from layout.layers")
-        if int(ml.get("slots", -1)) != want.slots[L]:
+        if coverage != "all" and int(ml.get("slots", -1)) != want.slots[L]:
             raise ValueError(f"sidecar manifest: layer {L}: {ml.get('slots')} slots != the image's {want.slots[L]} "
                              f"(built for another slot plan? the image's slots = --moe-slots + --moe-prefetch; "
                              f"rebuild the sidecar with --slots {want.slots[L]} or --slot-plan)")
@@ -289,7 +290,8 @@ def check_layout(m: dict[str, Any], image: Any) -> None:
         for i, (a, b) in enumerate(zip(ms, wl["slabs"], strict=True)):
             if not isinstance(a, dict):
                 raise TypeError(f"sidecar manifest: layer {L}: slab {i} is not a JSON object ({a!r})")
-            for k in ("name", "offset", "stride", "bytes"):
+            keys = ("name", "stride", "bytes") if coverage == "all" else ("name", "offset", "stride", "bytes")
+            for k in keys:
                 if a.get(k) != b[k]:
                     raise ValueError(f"sidecar manifest: layer {L} slab {i}: {k} {a.get(k)!r} != the image's {b[k]!r}")
     rb = lay.get("run_bytes")
@@ -358,7 +360,9 @@ def pack_digest(image: Any) -> str:
     lay = layout_of_image(image)
     h.update(json.dumps({"layers": [int(L) for L in lay.layers],
                          "run_bytes": {str(L): int(n) for L, n in lay.run_bytes.items()},
-                         "slabs": {str(L): lay.layer_dict(L)["slabs"] for L in lay.layers}}, sort_keys=True).encode())
+                         "slabs": {str(L): [{k: sl[k] for k in ("name", "stride", "bytes")}
+                                            for sl in lay.layer_dict(L)["slabs"]] for L in lay.layers}},
+                        sort_keys=True).encode())
     return h.hexdigest()
 
 
@@ -460,6 +464,8 @@ class SidecarReader:
         self.drop = bool(drop)  # (parent buffered reads: POSIX_FADV_DONTNEED so the sidecar does not fill page cache)
         self.dropped = 0
         self.merged_runs = 0
+        self.direct_to_slot = 0  # (O_DIRECT reads written straight into the slot BO; probe succeeded)
+        self._direct_slot_ok: bool | None = None
         self.want_direct = bool(direct)
         self.direct = bool(direct) and O_DIRECT != 0
         self.direct_reason: str | None = None if self.direct or not direct else "O_DIRECT not available on this platform"
@@ -553,6 +559,21 @@ class SidecarReader:
                 if en.offset + n <= self.sidecar.size:
                     buf = self._staging(n)
                     try:
+                        if (self._direct_slot_ok is not False and int(out.ctypes.data) % ALIGN == 0
+                                and n % ALIGN == 0 and dst.shape[0] >= n):
+                            # (direct-to-slot: the BO mapping accepted O_DIRECT writes -- no staging bounce copy)
+                            try:
+                                self._pread_all(self._dfd, memoryview(out[:n]).cast("B"), en.offset)
+                            except OSError:
+                                self._direct_slot_ok = False  # (latch: use staging bounce from now on)
+                            else:
+                                self._direct_slot_ok = True
+                                self.direct_to_slot += 1
+                                self.dio_reads += 1
+                                self.dio_bytes += en.nbytes
+                                self._check(en, out)  # (the CRC first: a mismatch raises; slot is now partial? re-read)
+                                self._done(en, t0)
+                                return
                         self._pread_all(self._dfd, memoryview(buf).cast("B"), en.offset)
                     except OSError as e:
                         # (the filesystem took the open but not the aligned read: latch buffered; a short read of a
@@ -584,7 +605,9 @@ class SidecarReader:
         """Read a batch of entries into their slot runs; consecutive entries (in file order, max ``merge`` entries /
         a contiguous -- their offsets adjacent) are one ``preadv`` (MobiInfer's read-merging, its ``MERGE_MAX_EXPERTS``
         default 4); any failure falls back to each entry's own read (never mixes up a slot)."""
-        if len(items) <= 1 or merge <= 1 or any(en.nbytes % ALIGN for en, _ in items):
+        if (len(items) <= 1 or merge <= 1 or any(en.nbytes % ALIGN for en, _ in items)
+                or (self.direct and self._direct_slot_ok)):
+            # (direct-to-slot: each read goes straight into its aligned slot run, no merge/staging)
             for en, dst in items:
                 self.read_into(en, dst)
             return
@@ -675,6 +698,8 @@ class SidecarReader:
             if self.direct:
                 out += (f"; O_DIRECT {self.dio_reads} reads ({self.dio_bytes / 1e6:.1f} MB), buffered "
                         f"{self.buffered_reads} ({self.buffered_bytes / 1e6:.1f} MB)")
+                if self.direct_to_slot:
+                    out += f", direct-to-slot {self.direct_to_slot}"
             else:
                 out += f"; O_DIRECT failed, buffered fallback ({self.direct_reason})"
         else:

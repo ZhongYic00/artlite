@@ -520,6 +520,8 @@ class ExpertPool:
                 if r.direct:
                     out += (f"; O_DIRECT {r.dio_reads} reads ({r.dio_bytes / 1e6:.1f} MB), buffered "
                             f"{r.buffered_reads} ({r.buffered_bytes / 1e6:.1f} MB)")
+                    if getattr(r, "direct_to_slot", 0):
+                        out += f", direct-to-slot {r.direct_to_slot}"
                 else:
                     out += f"; O_DIRECT fallback to buffered ({r.direct_reason})"
             if r.drop or r.dropped:

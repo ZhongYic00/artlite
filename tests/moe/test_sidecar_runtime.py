@@ -457,3 +457,21 @@ def test_read_many_merges_adjacent_entries(tmp_path: object) -> None:
     assert rd2.merged_runs == 1 and rd2.hits == 4 and rd2.crc_checked == 4
     for i, d in enumerate(dsts):
         assert (d == ((i * 17 + 1) & 0xFF)).all()
+
+
+def test_full_coverage_sidecar_with_extra_prefetch_slots(tmp_path: object) -> None:
+    """A coverage=all sidecar (built for the base slots) loads on an image with extra prefetch slots: slots and slab
+    offsets differ, but run_bytes/slab stride/bytes/entries fit (expert -> slot-run bytes are the same)."""
+    _out, _man, m, g = _write(tmp_path, {0: [3, 1], 2: [5]})
+    m2 = json.loads(json.dumps(m))
+    m2["coverage"] = "all"
+    m2["digest"] = S.manifest_digest(m2)
+    man2 = str(tmp_path) + "/full.json"
+    with open(man2, "w") as f:
+        json.dump(m2, f)
+    img = FakeImage(slots={0: 6, 1: 4, 2: 4})  # (base slots 4/2/2 + 2 prefetch)
+    sc = RS.load_sidecar(man2, image=img, gguf=g)
+    assert len(sc) == 3
+    pool = Pool(img, g, sidecar=man2)
+    pool.pack(0, [(3, 0)])
+    assert np.array_equal(pool.out[:RUN], _want(0, 3))
