@@ -393,6 +393,7 @@ class Sidecar:
         self.layers = tuple(int(L) for L in (manifest.get("layers") or sorted({L for L, _ in self.entries})))
         self.run_bytes = {int(L): int(n) for L, n in manifest["layout"]["run_bytes"].items()}
         self.n_experts = int(manifest.get("n_experts") or 0)
+        self.coverage = manifest.get("coverage", "slots")
         self.warnings: list[str] = list(manifest.get("_warnings") or [])
 
     def check_image(self, image: Any) -> None:

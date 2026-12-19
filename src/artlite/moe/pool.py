@@ -546,6 +546,12 @@ class Cuts:
         self.prefetch = prefetch
         self.horizon = horizon
         self.willneed = willneed  # (MADV_WILLNEED the predicted experts' rows into the file cache before the pack)
+        self._pf_ema_hit = 0.5  # (adaptive lookahead: per-layer demand hit-rate EMA; prefetch only on low hit/early steps)
+        self._pf_steps = 0
+        self._pf_paused = False
+        # (a full-coverage sidecar already serves every expert's miss from SSD with O_DIRECT: lookahead packing only
+        # adds reads and evicts demand slots; the prewarm handles the hot set)
+        self._pf_off_full_sidecar = bool(getattr(pool.sidecar, "coverage", None) == "all")
         self.S = 1
         self._trace_path = trace
         self._predicted_ids: dict[int, np.ndarray] = {}
@@ -590,6 +596,15 @@ class Cuts:
         except _native.Error as e:  # (never pushed: an address outside the image would fault or hang the dispatch)
             raise RuntimeError(f"layer {L}: {e}") from None
         pool.served(L, n, m)
+        # (adaptive lookahead: stop prefetching when the slots already hold the step's experts; resume on misses)
+        hit = 1.0 - m / max(n, 1)
+        self._pf_ema_hit = 0.8 * self._pf_ema_hit + 0.2 * hit
+        self._pf_steps += 1
+        if self._pf_steps >= 3:
+            if self._pf_ema_hit >= 0.90:
+                self._pf_paused = True
+            elif self._pf_ema_hit < 0.80:
+                self._pf_paused = False
         used = pool.expert[L][pool.last[L] == clock]  # (the experts this cut served: the slots at its clock)
         if (pred := self._predicted_ids.pop(L, None)) is not None and pred.size:
             pool.prefetch_reused += int(np.isin(used, pred).sum())
@@ -663,7 +678,7 @@ class Cuts:
     def _start_prefetch(self, k: int) -> None:
         """Predict the next MoE layer's experts from this layer's router input x and the next layer's router weights,
         and pack them on the pool's worker while the NPU runs the next part."""
-        if self.prefetch <= 0 or not self.moe_in:
+        if self.prefetch <= 0 or not self.moe_in or self._pf_paused or self._pf_off_full_sidecar:
             return
         L = self.layers[k]
         i = self.layers.index(L)
