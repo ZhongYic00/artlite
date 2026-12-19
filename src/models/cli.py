@@ -158,6 +158,8 @@ def arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--moe-sidecar-drop", action="store_true",
                    help="with --moe-sidecar (buffered pread): POSIX_FADV_DONTNEED each entry's pages after reading "
                    "it, so a large sidecar does not fill the page cache")
+    p.add_argument("--moe-sidecar-nocrc", action="store_true",
+                   help="with --moe-sidecar: skip the per-entry CRC32 (trust a sidecar verified offline; faster)")
     vis = p.add_argument_group("images in the prompt (Qwen3.5 / 3.6 / 3.8, MiniCPM-V 4.7, LFM3-VL)")
     vis.add_argument("--mmproj", type=model_path, help="the vision or speech encoder's GGUF file (mmproj-*.gguf), or a checkpoint directory (its vision tower)")
     vis.add_argument("--image", action="append", default=[],
@@ -469,7 +471,8 @@ def main(argv: list[str] | None = None) -> None:
                "moe_slot_plan": args.moe_slot_plan, "moe_route_trace": args.moe_route_trace,
                "moe_io_threads": args.moe_io_threads, "moe_willneed": args.moe_willneed,
                "moe_sidecar": args.moe_sidecar, "moe_direct": args.moe_direct,
-               "moe_sidecar_drop": args.moe_sidecar_drop, **spec_options(args)}
+               "moe_sidecar_drop": args.moe_sidecar_drop, "moe_sidecar_nocrc": args.moe_sidecar_nocrc,
+               **spec_options(args)}
     options = {k: v for k, v in options.items() if v is not None}  # (``open_model``'s)
     variables = {k: v for k, v in args.chat_template_kwargs.items() if k not in TEMPLATE_RESERVED} | \
         ({} if args.reasoning_effort == "default" else {"reasoning_effort": args.reasoning_effort})

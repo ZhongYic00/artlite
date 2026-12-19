@@ -138,6 +138,8 @@ def arg_parser() -> argparse.ArgumentParser:
                    "buffer; falls back to buffered pread and latches if the filesystem refuses it); default: off")
     p.add_argument("--moe-sidecar-drop", action="store_true",
                    help="with --moe-sidecar (buffered pread): POSIX_FADV_DONTNEED each entry's pages after reading")
+    p.add_argument("--moe-sidecar-nocrc", action="store_true",
+                   help="with --moe-sidecar: skip the per-entry CRC32 (trust a sidecar verified offline; faster)")
     return p
 
 
@@ -384,7 +386,8 @@ def main(argv: list[str] | None = None) -> None:
                                    "moe_prewarm": args.moe_prewarm, "moe_slot_plan": args.moe_slot_plan,
                                    "moe_route_trace": args.moe_route_trace, "moe_io_threads": args.moe_io_threads,
                                    "moe_willneed": args.moe_willneed, "moe_sidecar": args.moe_sidecar,
-                                   "moe_direct": args.moe_direct, "moe_sidecar_drop": args.moe_sidecar_drop}
+                                   "moe_direct": args.moe_direct, "moe_sidecar_drop": args.moe_sidecar_drop,
+                                   "moe_sidecar_nocrc": args.moe_sidecar_nocrc}
                                   if (args.moe_slots or args.moe_slot_plan) else {}))
             npu = model.load(capacity=capacity)
         except (OSError, ValueError, NotImplementedError) as e:

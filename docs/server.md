@@ -719,6 +719,7 @@ Generation:
 | `--moe-sidecar MANIFEST` | with an expert pool: a packed expert sidecar's JSON manifest, as [artlite-cli](cli.md#text)'s |
 | `--moe-direct` | with `--moe-sidecar`: read its entries with O_DIRECT (falls back to buffered and latches), as [artlite-cli](cli.md#text)'s (default: buffered) |
 | `--moe-sidecar-drop` | with `--moe-sidecar`: drop each entry's pages from the page cache after a buffered read, as [artlite-cli](cli.md#text)'s |
+| `--moe-sidecar-nocrc` | with `--moe-sidecar`: skip the per-entry CRC32 (sidecar verified offline), as [artlite-cli](cli.md#text)'s |
 | `--temp`, `--top-k`, `--top-p`, `--min-p`, `--repeat-penalty`, `--repeat-last-n`, `--presence-penalty`, `--frequency-penalty` | sampling defaults (default: the model's), as [artlite-cli](cli.md)'s |
 | `-s SEED`, `--seed` | sampling seed (default -1: random per request) |
 | `-rea on\|off\|auto`, `--reasoning` | let a model with a thinking mode think first (auto: when it has one; default off); a request's `chat_template_kwargs.enable_thinking` and the UI's toggle override it |

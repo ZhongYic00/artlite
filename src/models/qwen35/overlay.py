@@ -204,7 +204,8 @@ class QwenOverlay(ParoSteps, ModelOverlay):
                  image: QwenImage | None = None, slots: int | None = None, gu: frozenset[int] = frozenset(),
                  drafts: bool | None = None, sequences: int = 1, taps: tuple[int, ...] = (), prefetch: int = 0,
                  prewarm: str | None = None, route_trace: str | None = None, io_threads: int = 0,
-                 willneed: bool = False, sidecar: str | None = None, direct: bool = False, sidecar_drop: bool = False):
+                 willneed: bool = False, sidecar: str | None = None, direct: bool = False, sidecar_drop: bool = False,
+                 sidecar_nocrc: bool = False):
         """slots: a step's token slots at most (default ``slots_of``, ``drafts``: whether a drafter's steps of several
         tokens run, default: whether the file has its own MTP layer); taps: a DFlash2 drafter's (a PARO checkpoint's: the
         layers whose input goes out as a plain copy too, ``paro_steps``; the image's ``taps``)."""
@@ -218,6 +219,7 @@ class QwenOverlay(ParoSteps, ModelOverlay):
         self.io_threads = io_threads
         self.willneed = willneed
         self.sidecar_drop = sidecar_drop
+        self.sidecar_nocrc = sidecar_nocrc
         self.sidecar = sidecar
         self.direct = direct
         cfg, img = self.cfg, self.image
@@ -609,7 +611,8 @@ class QwenOverlay(ParoSteps, ModelOverlay):
                                  f"{self.SLOTS} tokens' experts), not {min(sizes)}")
             self.expert_pool = ExpertPool(self.image, self.gguf, self.dev.view("W"), self.dev.address("W"),
                                           threads=self.io_threads, sidecar=self.sidecar, direct=self.direct,
-                                          drop=self.sidecar_drop, prefetch=self.prefetch)
+                                          drop=self.sidecar_drop, prefetch=self.prefetch,
+                                          verify=not self.sidecar_nocrc)
             if self.prewarm:
                 import json
                 try:

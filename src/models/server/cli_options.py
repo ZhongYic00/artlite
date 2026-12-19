@@ -114,6 +114,8 @@ def arg_parser(*, env: bool = True) -> argparse.ArgumentParser:
                      "buffer; falls back to buffered pread and latches if the filesystem refuses it); default: off")
     gen.add_argument("--moe-sidecar-drop", action="store_true",
                      help="with --moe-sidecar (buffered pread): POSIX_FADV_DONTNEED each entry's pages after reading")
+    p.add_argument("--moe-sidecar-nocrc", action="store_true",
+                   help="with --moe-sidecar: skip the per-entry CRC32 (trust a sidecar verified offline; faster)")
     gen.add_argument("--temp", type=float, help="sampling temperature (default: the model's; 0: greedy)")
     gen.add_argument("--top-k", type=int, help="sample among the k most likely tokens (default: the model's)")
     gen.add_argument("--top-p", type=float, help="nucleus sampling threshold (default: the model's)")

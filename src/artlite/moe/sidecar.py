@@ -409,8 +409,8 @@ class Sidecar:
     def __contains__(self, key: tuple[int, int]) -> bool:
         return key in self.entries
 
-    def reader(self, *, direct: bool = False, drop: bool = False) -> SidecarReader:
-        return SidecarReader(self, direct=direct, drop=drop)
+    def reader(self, *, direct: bool = False, drop: bool = False, verify: bool = True) -> SidecarReader:
+        return SidecarReader(self, direct=direct, drop=drop, verify=verify)
 
 
 def load_sidecar(manifest_path: str, *, image: Any | None = None, gguf: Any | None = None,
@@ -459,9 +459,10 @@ class SidecarReader:
     the first time it is read. Counters: ``hits``, ``bytes``, ``s`` (entries, bytes, seconds), ``dio_reads``,
     ``dio_bytes``, ``buffered_reads``, ``buffered_bytes``, ``crc_checked``, ``dio_fallbacks``."""
 
-    def __init__(self, sidecar: Sidecar, *, direct: bool = False, drop: bool = False):
+    def __init__(self, sidecar: Sidecar, *, direct: bool = False, drop: bool = False, verify: bool = True):
         self.sidecar = sidecar
         self.path = sidecar.sidecar
+        self.verify = bool(verify)  # (False: trust a sidecar verified offline; skip the per-entry CRC32)
         self.drop = bool(drop)  # (parent buffered reads: POSIX_FADV_DONTNEED so the sidecar does not fill page cache)
         self.dropped = 0
         self.merged_runs = 0
@@ -538,6 +539,8 @@ class SidecarReader:
             got += r
 
     def _check(self, en: Entry, buf: np.ndarray) -> None:
+        if not self.verify:
+            return
         key = (en.layer, en.expert)
         if key in self._crc_ok:
             return
@@ -550,6 +553,8 @@ class SidecarReader:
 
     def _check_parallel(self, en: Entry, buf: np.ndarray) -> None:
         """CRC check from a parallel reader: zlib outside the lock, counters inside it (a mismatch raises)."""
+        if not self.verify:
+            return
         key = (en.layer, en.expert)
         if key in self._crc_ok:
             return
@@ -738,7 +743,7 @@ class SidecarReader:
         O_DIRECT fallback (if any)."""
         mb = self.bytes / 1e6
         out = (f"sidecar {self.hits} entries {mb:.1f} MB in {self.s:.2f} s ({mb / max(self.s, 1e-9):.0f} MB/s), "
-               f"{self.crc_checked} CRC checked")
+               f"{self.crc_checked} CRC checked" + ("" if self.verify else " (CRC off)"))
         if self.merged_runs:
             out += f", {self.merged_runs} merged reads"
         if self.want_direct:

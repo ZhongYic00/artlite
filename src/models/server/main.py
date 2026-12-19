@@ -108,7 +108,8 @@ def serve_model(args: argparse.Namespace, report: Report | None) -> None:
                 "moe_slot_plan": args.moe_slot_plan, "moe_route_trace": args.moe_route_trace,
                 "moe_io_threads": args.moe_io_threads, "moe_willneed": args.moe_willneed,
                 "moe_sidecar": args.moe_sidecar, "moe_direct": args.moe_direct,
-                "moe_sidecar_drop": args.moe_sidecar_drop, **spec_options(args)}
+                "moe_sidecar_drop": args.moe_sidecar_drop, "moe_sidecar_nocrc": args.moe_sidecar_nocrc,
+                **spec_options(args)}
         model = open_model(args.model, chat_template=template, **{k: v for k, v in opts.items() if v is not None})
         if args.reasoning == "on" and not model.thinks:
             log.warning("%s has no thinking mode: --reasoning on has no effect", model.name)

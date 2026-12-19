@@ -56,6 +56,7 @@ largest test (`n_ctx` in the results). `backends` is `NPU` and `gpu_info` is the
 | `--moe-sidecar MANIFEST` | with an expert pool: a packed expert sidecar's JSON manifest, as [artlite-cli](cli.md#text)'s |
 | `--moe-direct` | with `--moe-sidecar`: read its entries with O_DIRECT (falls back to buffered and latches), as [artlite-cli](cli.md#text)'s (default: buffered) |
 | `--moe-sidecar-drop` | with `--moe-sidecar`: drop each entry's pages from the page cache after a buffered read, as [artlite-cli](cli.md#text)'s |
+| `--moe-sidecar-nocrc` | with `--moe-sidecar`: skip the per-entry CRC32 (sidecar verified offline), as [artlite-cli](cli.md#text)'s |
 
 `-p`, `-n` and `-d` take llama-bench's value lists: comma-separated values or ranges `first-last`, `first-last+step`,
 `first-last*mult` (`-p 512-8192*2`). `-n 0` or `-p 0` leaves those tests out.

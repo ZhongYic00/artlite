@@ -475,3 +475,14 @@ def test_full_coverage_sidecar_with_extra_prefetch_slots(tmp_path: object) -> No
     pool = Pool(img, g, sidecar=man2)
     pool.pack(0, [(3, 0)])
     assert np.array_equal(pool.out[:RUN], _want(0, 3))
+
+
+def test_sidecar_nocrc_skips_verification(tmp_path: object) -> None:
+    """verify=False trusts an offline-verified sidecar: a corrupted entry is read without the CRC32 error and
+    crc_checked stays 0 (the default still raises)."""
+    _out, man, _m, g = _write(tmp_path, {0: [3]})
+    pool = Pool(FakeImage(), g, sidecar=man, direct=False, verify=False)
+    pool.pack(0, [(3, 0)])
+    assert np.array_equal(pool.out[:RUN], _want(0, 3))
+    assert pool.sidecar_reader.crc_checked == 0 and not pool.sidecar_reader.verify
+    assert "CRC off" in pool.stats()

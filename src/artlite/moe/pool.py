@@ -88,7 +88,7 @@ class ExpertPool:
 
     def __init__(self, image: Any, gguf: GGUFFile, out: np.ndarray, base: int, *, threads: int = 0,
                  sidecar: str | Sidecar | None = None, direct: bool = False, drop: bool = False, merge: int = 4,
-                 prefetch: int = 0):
+                 prefetch: int = 0, verify: bool = True):
         assert image.pool > 0 and image.slabs, "an image of an expert pool"
         self.img, self.gguf, self.out, self.base = image, gguf, out, base
         self.merge = int(merge)
@@ -101,7 +101,7 @@ class ExpertPool:
                 self.sidecar = sidecar
             else:
                 self.sidecar = load_sidecar(sidecar, image=image, gguf=gguf)
-            self.sidecar_reader = self.sidecar.reader(direct=direct, drop=drop)
+            self.sidecar_reader = self.sidecar.reader(direct=direct, drop=drop, verify=verify)
             self.direct = bool(direct)
         else:
             self.direct = False
@@ -573,7 +573,8 @@ class ExpertPool:
             out += (f"; sidecar {self.sidecar_hits} of {self.sidecar_hits + self.sidecar_fallback} packs: "
                     f"{r.bytes / 1e6:.1f} MB in {self.sidecar_s:.2f} s "
                     f"({r.bytes / 1e6 / max(self.sidecar_s, 1e-9):.0f} MB/s), fallback {self.sidecar_fallback} "
-                    f"packs in {self.fallback_s:.2f} s, {r.crc_checked} CRC checked")
+                    f"packs in {self.fallback_s:.2f} s, {r.crc_checked} CRC checked"
+                    + ("" if r.verify else " (CRC off)"))
             if getattr(r, "merged_runs", 0):
                 out += f", {r.merged_runs} merged reads"
             if r.want_direct:
