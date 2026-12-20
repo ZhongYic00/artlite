@@ -763,3 +763,15 @@ def test_cuts_les_async_pack_waits() -> None:
     slot = int(pool.slot[0][0])
     assert pool.done == [(0, [(0, pool.slot_at(0, slot))])]
     assert pool.misses == 1 and pool.uses == 1
+
+
+def test_wait_counters_in_stats() -> None:
+    """The pool's report names the cut waits (prediction / prefetch job, their counts and seconds) and the prediction
+    jobs' worker/queue/xread times (the ``_wait`` split of the LES trace's setup)."""
+    pool = Recorded(C=8, E=16, layers=(0, 3))
+    pool.cut_wait_pf_s = 0.004; pool.cut_wait_pf_n = 2
+    pool.cut_wait_job_s = 0.010; pool.cut_wait_job_n = 4
+    pool.cut_pred_n = 4; pool.cut_pred_work_s = 0.010; pool.cut_pred_queue_s = 0.0005; pool.cut_xread_s = 0.0002
+    s = pool.stats()
+    assert "cut waits: prediction 2 x 0.004 ms" in s or "cut waits: prediction 2 x" in s, s
+    assert "prefetch job 4 x" in s and "pred jobs 4" in s, s

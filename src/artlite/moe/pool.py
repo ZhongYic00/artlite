@@ -119,6 +119,15 @@ class ExpertPool:
         self._demand_cond = threading.Condition()
         self._demand_active = 0
         self._demand_waits = 0
+        self.cut_wait_pf_s = 0.0  # (``Cuts._wait``: seconds and counts, the prediction / prefetch-job futures waited for)
+        self.cut_wait_pf_n = 0
+        self.cut_wait_job_s = 0.0
+        self.cut_wait_job_n = 0
+        self.cut_pred_n = 0  # (prediction jobs submitted)
+        self.cut_pred_work_s = 0.0  # (their worker time)
+        self.cut_pred_queue_s = 0.0  # (the worker's start after the submit)
+        self.cut_xread_s = 0.0  # (the router input read on the cut thread)
+        self.demand_wait_s = 0.0  # (a prefetch job's wait for the demand's pack: ``_demand_active``)
         self.demand_C = {L: max(1, self.layer_C[L] - self.prefetch_slots) for L in self.layers}
         self.prewarm_pinned: set[int] = set()  # (layers whose prewarmed hot set stays pinned through prefill settle)
         self.ring = max(self.E - c for c in self.layer_C.values())  # (a ring half: the most experts a visit packs)
@@ -324,10 +333,12 @@ class ExpertPool:
         if len(experts) == 0:
             return 0.0
         if self._demand_active:  # (MobiInfer demand priority: background prefetch waits for the demand's pack)
+            t_w = time.perf_counter()
             with self._demand_cond:
                 self._demand_waits += 1
                 while self._demand_active:
                     self._demand_cond.wait()
+            self.demand_wait_s += time.perf_counter() - t_w
         experts = np.sort(np.asarray(experts, np.int64))  # (ascending: a layer's rows of a tensor read in file order)
         t0 = time.perf_counter()
         self.clock += 1
@@ -610,6 +621,15 @@ class ExpertPool:
             out += f"; momentum {self.momentum_applied} lookahead residuals"
         if self._demand_waits:
             out += f"; demand-priority waits {self._demand_waits}"
+        if self.cut_wait_pf_n or self.cut_wait_job_n:
+            out += (f"; cut waits: prediction {self.cut_wait_pf_n} x {self.cut_wait_pf_s / max(1, self.cut_wait_pf_n) * 1e3:.3f} ms"
+                    f" ({self.cut_wait_pf_s:.2f} s), prefetch job {self.cut_wait_job_n} x "
+                    f"{self.cut_wait_job_s / max(1, self.cut_wait_job_n) * 1e3:.3f} ms ({self.cut_wait_job_s:.2f} s)")
+        if self.cut_pred_n:
+            out += (f", pred jobs {self.cut_pred_n}: worker {self.cut_pred_work_s:.2f} s, queue "
+                    f"{self.cut_pred_queue_s:.2f} s, xread {self.cut_xread_s:.2f} s")
+        if self.demand_wait_s:
+            out += f", prefetch demand-wait {self.demand_wait_s:.2f} s"
         if self.wn_experts:
             out += (f"; willneed {self.wn_experts} experts in {self.wn_ranges} ranges "
                     f"({self.wn_bytes / 1e6:.1f} MB) in {self.wn_s:.2f} s")
@@ -707,6 +727,14 @@ class Cuts:
         self.les_pk: dict[int, np.ndarray] = {}
         self.les_miss: dict[int, int] = {}  # (the LES layer whose cut packs its misses next: the routing cut set it)
         self.les_m: dict[int, int] = {}  # (its misses' count: ``pool.missed``' first m pairs)
+        self._pred_begin_s = 0.0  # (``_start_prefetch``: the worker's start time of its current job, perf_counter)
+        self._pred_submit_s = 0.0  # (``_schedule_prefetch``: when it submitted the prediction job)
+        self._pred_read_s = 0.0  # (``_schedule_prefetch``: the router input read on the cut's thread, seconds)
+        self._pred_work_s = 0.0  # (``_start_prefetch``: the prediction's own time (weights matmul, ids, willneed, submit), seconds)
+        self._wait_pf_s = 0.0  # (``_wait``: the prediction future's wait, seconds and count)
+        self._wait_np = 0
+        self._wait_job_s = 0.0  # (``_wait``: the prefetch job future's wait, seconds and count)
+        self._wait_nj = 0
         self._events: list[tuple[str, int]] = []  # (the cuts' kinds, for tests: ("cut", L) / ("routing", L) / ("pack", L) / ("local", L))
         # (LES: the per-half A objects of a layer's expert: the gate / up and down tiles a half has)
         self.les_per: dict[int, int] = {}
@@ -939,16 +967,30 @@ class Cuts:
         """Wait for the prefetch job of layer L (another layer's runs on meanwhile)."""
         pf = self._pf_fut.pop(L, None)
         if pf is not None:  # (its prediction submits the prefetch job, so wait it first)
+            t0 = time.perf_counter()
             try:
                 pf.result()
             except (OSError, RuntimeError, ValueError, _native.Error) as e:  # (prediction is a hint)
                 self._prefetch_error = f"{type(e).__name__}: {e}"
+            dt = time.perf_counter() - t0
+            self._wait_pf_s += dt
+            self._wait_np += 1
+            self.pool.cut_wait_pf_s += dt
+            self.pool.cut_wait_pf_n += 1
+            self._les_event("wait_pf", layer=L, s=dt)
         fut = self._jobs.pop(L, None)
         if fut is not None:
+            t0 = time.perf_counter()
             try:
                 fut.result()
             except (OSError, RuntimeError, ValueError, _native.Error) as e:  # (prefetch is a hint: demand serves again)
                 self._prefetch_error = f"{type(e).__name__}: {e}"
+            dt = time.perf_counter() - t0
+            self._wait_job_s += dt
+            self._wait_nj += 1
+            self.pool.cut_wait_job_s += dt
+            self.pool.cut_wait_job_n += 1
+            self._les_event("wait_job", layer=L, s=dt)
 
     def _drain(self) -> None:
         for L in tuple(self._pf_fut):
@@ -1016,11 +1058,17 @@ class Cuts:
         L_next = self.layers[(i + 1) % len(self.layers)]
         if L_next in self._pf_fut:
             return
+        t0 = time.perf_counter()
         x = self._read_x(self.layers[i])
         if x is None:
             return
+        rd = time.perf_counter() - t0
+        self._pred_read_s += rd
+        self.pool.cut_xread_s += rd
         if self._pf_exec is None:
             self._pf_exec = ThreadPoolExecutor(1, thread_name_prefix="moe-prefetch-pred", initializer=portable.start_cpus)
+        self._pred_submit_s = time.perf_counter()
+        self.pool.cut_pred_n += 1
         self._pf_fut[L_next] = self._pf_exec.submit(self._start_prefetch, i, x)
 
     def _start_prefetch(self, k: int, x: np.ndarray | None = None) -> None:
@@ -1031,6 +1079,9 @@ class Cuts:
         L = self.layers[k]
         i = self.layers.index(L)
         targets = self.layers[i + 1:i + 1 + self.horizon]
+        self._pred_begin_s = time.perf_counter()
+        self.pool.cut_pred_queue_s += self._pred_begin_s - self._pred_submit_s
+        self._les_event("pred_begin", layer=L, queued=(self._pred_begin_s - self._pred_submit_s) * 1e3)
         if not targets:
             return
         if x is None:
@@ -1072,6 +1123,10 @@ class Cuts:
                 except (OSError, RuntimeError, ValueError, _native.Error):
                     pass  # (a hint: a failure does not stop the demand, as ``_wait``'s)
             self._jobs[t] = self.pool.submit_prefetch(t, arr)
+        wk = time.perf_counter() - self._pred_begin_s
+        self._pred_work_s += wk
+        self.pool.cut_pred_work_s += wk
+        self._les_event("pred_end", layer=L, work_s=wk)
 
 
 # the header words of a control task's writes (``route.packet_words``: per BD two writes of a stream header and a
