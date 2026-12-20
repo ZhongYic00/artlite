@@ -765,6 +765,7 @@ class Cuts:
                                         pool.slot[L], pool.expert[L], pool.last[L], clock, pool.missed, POLL_S)
         except _native.Error as e:  # (never pushed: an address outside the image would fault or hang the dispatch)
             raise RuntimeError(f"layer {L}: {e}") from None
+        self._schedule_prefetch(k)  # (start the prediction while the demand's misses pack)
         pool.served(L, n, m)
         # (adaptive lookahead: stop prefetching when the slots already hold the step's experts; resume on misses)
         hit = 1.0 - m / max(n, 1)
@@ -799,7 +800,6 @@ class Cuts:
             # (an append per cut, closed at once: the trace is small and the file's descriptor stays clean)
             with open(self._trace_path, "a", encoding="utf-8") as f:
                 f.write(json.dumps({"layer": L, "experts": [used.tolist()]}) + "\n")
-        self._schedule_prefetch(k)
 
     def cut_les(self, L: int, k: int) -> None:
         """The LES routing cut of layer L (cut 2 k): the routing's control packets and metadata awaited in DDR (the
@@ -836,6 +836,7 @@ class Cuts:
         except _native.Error as e:  # (never pushed: an address outside the image would fault or hang the dispatch)
             raise RuntimeError(f"layer {L}: {e}") from None
         pool.count(L, int(nexp), int(mctr))
+        self._schedule_prefetch(self.layers.index(L))  # (overlap the prediction with the miss pack/resident pass)
         self.les_miss[L] = self.les_m[L] = int(mctr)
         hit = 1.0 - mctr / max(int(nexp), 1)
         self._pf_ema_hit = 0.8 * self._pf_ema_hit + 0.2 * hit
@@ -891,7 +892,6 @@ class Cuts:
         if self._trace_path:
             with open(self._trace_path, "a", encoding="utf-8") as f:
                 f.write(json.dumps({"layer": L, "experts": [used.tolist()]}) + "\n")
-        self._schedule_prefetch(self.layers.index(L))
 
     def pack_les(self, L: int) -> None:
         """The LES pack cut of layer L: its misses (the ``pool.missed``' first m pairs of the routing cut) packed into
