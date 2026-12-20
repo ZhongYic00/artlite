@@ -681,6 +681,8 @@ class Cuts:
         self._l0_layer: int | None = None
         self._residual: dict[int, np.ndarray] = {}  # (z_true - z_pred of the previous step; MobiInfer momentum)
         self._jobs: dict[int, Future] = {}
+        self._pf_exec: ThreadPoolExecutor | None = None  # (lookahead prediction/read on its own thread)
+        self._pf_fut: dict[int, Future] = {}
         self._router_w: dict[int, np.ndarray] = {}
         self._prefetch_error: str | None = None
         self.layers = [L for L in cp if L in pool.first]
@@ -797,7 +799,7 @@ class Cuts:
             # (an append per cut, closed at once: the trace is small and the file's descriptor stays clean)
             with open(self._trace_path, "a", encoding="utf-8") as f:
                 f.write(json.dumps({"layer": L, "experts": [used.tolist()]}) + "\n")
-        self._start_prefetch(k)
+        self._schedule_prefetch(k)
 
     def cut_les(self, L: int, k: int) -> None:
         """The LES routing cut of layer L (cut 2 k): the routing's control packets and metadata awaited in DDR (the
@@ -889,7 +891,7 @@ class Cuts:
         if self._trace_path:
             with open(self._trace_path, "a", encoding="utf-8") as f:
                 f.write(json.dumps({"layer": L, "experts": [used.tolist()]}) + "\n")
-        self._start_prefetch(self.layers.index(L))
+        self._schedule_prefetch(self.layers.index(L))
 
     def pack_les(self, L: int) -> None:
         """The LES pack cut of layer L: its misses (the ``pool.missed``' first m pairs of the routing cut) packed into
@@ -926,12 +928,21 @@ class Cuts:
         if self._pack_exec is not None:
             self._pack_exec.shutdown(wait=True)
             self._pack_exec = None
+        if self._pf_exec is not None:
+            self._pf_exec.shutdown(wait=True)
+            self._pf_exec = None
         if self._les_file is not None:
             self._les_file.close()
             self._les_file = None
 
     def _wait(self, L: int) -> None:
         """Wait for the prefetch job of layer L (another layer's runs on meanwhile)."""
+        pf = self._pf_fut.pop(L, None)
+        if pf is not None:  # (its prediction submits the prefetch job, so wait it first)
+            try:
+                pf.result()
+            except (OSError, RuntimeError, ValueError, _native.Error) as e:  # (prediction is a hint)
+                self._prefetch_error = f"{type(e).__name__}: {e}"
         fut = self._jobs.pop(L, None)
         if fut is not None:
             try:
@@ -940,6 +951,8 @@ class Cuts:
                 self._prefetch_error = f"{type(e).__name__}: {e}"
 
     def _drain(self) -> None:
+        for L in tuple(self._pf_fut):
+            self._wait(L)
         for L in tuple(self._jobs):
             self._wait(L)
 
@@ -991,7 +1004,26 @@ class Cuts:
         order = np.lexsort((-best, -votes))
         return uniq[order][:k].tolist()
 
-    def _start_prefetch(self, k: int) -> None:
+    def _schedule_prefetch(self, k: int) -> None:
+        """Queue the lookahead prediction on its own thread. Read the layer's router input x here (the NPU's next part
+        may overwrite the ACT region; the x copy is safe for the worker), then let the worker do the matmul/prediction
+        and submit the prefetch job; the next cut waits in ``_wait``."""
+        if self.prefetch <= 0 or not self.moe_in or self._pf_paused:
+            return
+        if not self.layers:
+            return
+        i = k % len(self.layers)
+        L_next = self.layers[(i + 1) % len(self.layers)]
+        if L_next in self._pf_fut:
+            return
+        x = self._read_x(self.layers[i])
+        if x is None:
+            return
+        if self._pf_exec is None:
+            self._pf_exec = ThreadPoolExecutor(1, thread_name_prefix="moe-prefetch-pred", initializer=portable.start_cpus)
+        self._pf_fut[L_next] = self._pf_exec.submit(self._start_prefetch, i, x)
+
+    def _start_prefetch(self, k: int, x: np.ndarray | None = None) -> None:
         """Predict the next MoE layer's experts from this layer's router input x and the next layer's router weights,
         and pack them on the pool's worker while the NPU runs the next part."""
         if self.prefetch <= 0 or not self.moe_in or self._pf_paused:
@@ -1001,7 +1033,8 @@ class Cuts:
         targets = self.layers[i + 1:i + 1 + self.horizon]
         if not targets:
             return
-        x = self._read_x(L)
+        if x is None:
+            x = self._read_x(L)
         if x is None:
             return
         # (logit-residual momentum, MobiInfer's lookahead: z_adj = z_pred + gamma * (z_true(t-1) - z_pred(t-1));
