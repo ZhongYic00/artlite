@@ -748,6 +748,17 @@ class Cuts:
                 self.les_at[L] = (cp[L] + colb * pitch + 4 * MR.rbuf_meta(slots)) // 4  # (word of metadata block 0)
                 self.les_pk[L] = (les[L] + colb * XB) // 4  # (word of the column's LES region)
 
+    def warm_router(self) -> None:
+        """Dequantise every MoE layer's router weights now (the load/prefill, not the first decode step's cut): the
+        first lookahead prediction would otherwise pay the GGUF dequant in its worker (~2 ms a layer)."""
+        if self.prefetch <= 0:
+            return
+        for L in self.layers:
+            try:
+                self._weight(L)
+            except (KeyError, AttributeError, ValueError, TypeError):
+                pass
+
     def begin(self) -> None:
         """Before a step: the prefill's last jobs done (``ExpertPool.settle``), every layer's probe words zeroed in
         DDR."""

@@ -637,6 +637,7 @@ class QwenOverlay(ParoSteps, ModelOverlay):
                                  trace=self.route_trace, willneed=self.willneed,
                                  les=self.les if self.les_on else None, a_chain=self.op.a_chain,
                                  a_packet=self.op.PACKET.get("A"))
+            self.dev.cuts.warm_router()
         for s in range(1, self.sequences):
             self.select(s)
             self.reset()
