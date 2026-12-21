@@ -545,6 +545,35 @@ def test_prefetch_caps_after_skipping_resident() -> None:
     pool.prefetch(0, np.array([2, 10, 11, 12], np.int64))
     assert pool.slot[0][10] >= 4 and pool.slot[0][11] >= 4
     assert pool.slot[0][12] == -1
+    assert pool.prefetched == 2
+
+
+def test_prefetch_preserves_caller_ranking() -> None:
+    """A descending predicted ranking is not sorted before the K cap."""
+    pool = Recorded(C=6, E=16, layers=(0,))
+    pool.prefetch_slots = 2
+    pool.demand_C = {0: 4}
+    pool.prefetch(0, np.array([13, 12, 11, 10], np.int64))
+    assert pool.slot[0][13] >= 4 and pool.slot[0][12] >= 4
+    assert pool.slot[0][11] == -1 and pool.slot[0][10] == -1
+
+
+def test_prefetch_without_reserved_slots() -> None:
+    """The cap is only for K > 0; the no-extra-slots path keeps its old behavior."""
+    pool = Recorded(C=6, E=16, layers=(0,))
+    pool.prefetch(0, np.array([10, 11, 12, 13], np.int64))
+    assert pool.prefetched == 4
+    assert all(pool.slot[0][e] >= 0 for e in (10, 11, 12, 13))
+
+
+def test_prefetch_lru_rotates_between_calls() -> None:
+    """Distinct stamps in one lookahead make the next lookahead evict the oldest slot, not always slot C."""
+    pool = Recorded(C=6, E=16, layers=(0,))
+    pool.prefetch_slots = 2
+    pool.demand_C = {0: 4}
+    pool.prefetch(0, np.array([10, 11], np.int64))
+    pool.prefetch(0, np.array([12], np.int64))
+    assert pool.slot[0][10] == -1 and pool.slot[0][11] >= 4 and pool.slot[0][12] >= 4
 
 
 def test_prefetch_skips_last_layer(monkeypatch: pytest.MonkeyPatch) -> None:
