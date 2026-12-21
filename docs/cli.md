@@ -65,7 +65,7 @@ generation speeds go to stderr.
 | `--moe-direct` | with `--moe-sidecar`: read the sidecar's entries with `O_DIRECT` directly into the aligned slot BO when possible (the native `FileReads` batch; a staging buffer and copy where the slot is not aligned or the batch path is off); if the filesystem refuses it the reader latches the buffered path and reports the fallback; default: buffered `pread` |
 | `--moe-sidecar-drop` | with `--moe-sidecar` (buffered `pread`): `POSIX_FADV_DONTNEED` each entry's pages after reading it, so a large sidecar does not fill the page cache |
 | `--moe-sidecar-nocrc` | with `--moe-sidecar`: skip the per-entry CRC32 (trust a sidecar verified offline, e.g. `models.moe_sidecar verify --full`); faster, default: CRC checked once per entry |
-| `--moe-les` | with an expert pool: two-pass MoE decode (the resident pass on the NPU while the missing experts pack; the missing pass after); design of 8 slots; default off (see [MoE expert I/O](moe.md)) |
+| `--moe-les` | with an expert pool: two-pass MoE decode (the resident pass on the NPU while the missing experts pack; the missing pass after); design of 8 slots; default off |
 | `--mmproj FILE` | the vision or speech encoder's file (Qwen3.5 / 3.6 / 3.8: `mmproj-<model>-BF16.gguf`, or a checkpoint directory: its vision tower; MiniCPM-V 4.7: `mmproj-model-f16.gguf`; LFM3-VL-2B: `mmproj-LFM3-VL-2B-BF16.gguf`; LFM3-Audio-2B: `mmproj-LFM3-Audio-2B-Q8_0.gguf`; LFM3-Omni-2B: `mmproj-LFM3-Omni-2B-Q8_0.gguf`; Inkling 2 Mini: `mmproj-F16.gguf`): images, videos or audio in the prompt |
 | `--image FILE` | an image (repeatable), where the prompt has `<__media__>` (llama.cpp's marker), else before it ([Qwen](models/qwen35.md#images-qwen35--36--38-qwen4), [MiniCPM-V 4.7](models/qwen35.md#images-minicpm-v-47), [LFM3-VL-2B](models/lfm3.md#lfm3-vl-2b-images), [Inkling 2](models/inkling2.md#images)) |
 | `--video FILE` | a video (repeatable; [LFM3-VL-2B, LFM3-Omni-2B](models/lfm3.md#videos); FFmpeg's `ffmpeg` and `ffprobe` on PATH), where the prompt has `<__media__>`, else before it, after the images; LFM3-Omni hears its soundtrack |
@@ -115,7 +115,7 @@ shorter ones 1.1-1.25x as long (1K: 1.15 s instead of 1.05); the first prompt af
 (1K: 1.4 s). A miss costs ~0.2 ms while the system's file cache holds the model file, ~1.4 ms read from the disk; the
 summary on stderr counts them. It runs one sequence at a time.
 
-`--moe-sidecar MANIFEST` is an offline-baked packed-expert sidecar (see [MoE expert I/O](moe.md)): one contiguous 4096-aligned entry per hot expert
+`--moe-sidecar MANIFEST` is an offline-baked packed-expert sidecar: one contiguous 4096-aligned entry per hot expert
 in the pool's slot layout (each entry is what `ExpertPool.pack` writes into a slot; a read into an aligned slot run is
 copied or read directly), with a CRC32 per entry. The pool's packs serve the experts it holds from
 the sidecar (buffered `pread`, or `--moe-direct`: an `O_DIRECT` descriptor reading directly into the aligned slot BO
