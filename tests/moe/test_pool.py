@@ -534,7 +534,20 @@ def test_prefetch_ranks_and_caps_l0_union() -> None:
     assert pool.slot[0][12] == -1 and pool.slot[0][13] == -1 and pool.slot[0][14] == -1
 
 
-def test_prefetch_skips_last_layer() -> None:
+def test_prefetch_caps_after_skipping_resident() -> None:
+    """A resident expert in the ranking does not consume one of the K new prefetch slots."""
+    E, C = 16, 6
+    pool = Recorded(C=C, E=E, layers=(0,))
+    pool.prefetch_slots = 2
+    pool.demand_C = {0: 4}
+    pool.serve(0, np.array([2]))
+    pool.done.clear()
+    pool.prefetch(0, np.array([2, 10, 11, 12], np.int64))
+    assert pool.slot[0][10] >= 4 and pool.slot[0][11] >= 4
+    assert pool.slot[0][12] == -1
+
+
+def test_prefetch_skips_last_layer(monkeypatch: pytest.MonkeyPatch) -> None:
     """The last MoE layer has no next layer in its step: no x read and no empty prediction job."""
     E, C, off = 16, 8, 64
     pool = Recorded(C=C, E=E, layers=(0, 3))
@@ -545,6 +558,7 @@ def test_prefetch_skips_last_layer() -> None:
     dev.flush_lines = lambda name, offsets: None
     dev.fetch = lambda name, o, n: None
     cuts = P.Cuts(pool, dev, cp, pitch, 4, moe_in={0: (off, 16), 3: (off, 16)}, prefetch=2)
+    monkeypatch.setattr(cuts, "_read_x", lambda L: pytest.fail("the last layer must not read x"))
     cuts._schedule_prefetch(1)  # (the second and last MoE layer)
     assert cuts._pf_fut == {} and pool.cut_pred_n == 0
 

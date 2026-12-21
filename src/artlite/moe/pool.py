@@ -350,27 +350,26 @@ class ExpertPool:
                 if cancel.is_set():
                     return 0.0
                 self._pf_state[L] = "packing"
-        experts = np.sort(np.asarray(experts, np.int64))  # (ascending: a layer's rows of a tensor read in file order)
         t0 = time.perf_counter()
         self.clock += 1
         if self.prefetch_slots > 0:
             slot, expert, last = self.slot[L], self.expert[L], self.last[L]
             C = self.demand_C[L]
             K = self.layer_C[L] - C
-            # (a lookahead covers at most its K slots: keep the caller's ranking, not every id in the union)
+            # (a lookahead covers at most its K slots: keep the caller's ranking, skip the experts already resident
+            #  before capping, and pack the new experts in file order)
             ids = np.asarray(experts, np.int64)
             ids = ids[(ids >= 0) & (ids < self.E)]
-            # (distinct ids in the caller's order: cap by its ranking before sorting for the packer)
+            # (distinct ids in the caller's order)
             _, first = np.unique(ids, return_index=True)
             ids = ids[np.sort(first)]
+            ids = ids[slot[ids] < 0]
             if ids.size > K:
                 ids = ids[:K]
             ids.sort()
             miss: list[tuple[int, int]] = []
             for e in ids:
                 e = int(e)
-                if slot[e] >= 0:
-                    continue
                 rel = np.arange(C, C + K, dtype=np.int64)
                 empty = rel[expert[rel] < 0]
                 if empty.size:
@@ -392,6 +391,7 @@ class ExpertPool:
                 self._pf_packed.setdefault(L, set()).update(int(e) for e, _ in miss)
                 self.prefetch_s += self.pack(L, [(e, self.slot_at(L, s)) for e, s in miss], release=False)
             return time.perf_counter() - t0
+        experts = np.sort(np.asarray(experts, np.int64))  # (ascending: a layer's rows of a tensor read in file order)
         miss = np.empty((self.layer_C[L], 2), np.int64)  # (a local buffer: ``serve``'s is the demand's)
         m = _native.moe_pool_serve(np.ascontiguousarray(experts, np.int64), self.slot[L], self.expert[L], self.last[L],
                                    self.clock, miss)
