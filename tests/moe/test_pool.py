@@ -492,15 +492,61 @@ def test_prefetch_is_a_hint() -> None:
 
 def test_prefetch_slots_never_evict_demand() -> None:
     """With prefetch_slots K > 0, prefetch() puts predicted experts only in the K extra slots (C .. C+K-1); the
-    demand experts already in slots 0 .. C-1 are never evicted by a lookahead."""
+    demand experts already in slots 0 .. C-1 are never evicted by a lookahead, and an over-long union is capped
+    at the K slots by the caller's ranking."""
     pool = Recorded(C=6, E=16, layers=(0,))
     pool.prefetch_slots = 2
     pool.demand_C = {0: 4}
     pool.serve(0, np.array([1, 2, 3]))  # (demand slots 0..2)
+    pool.done.clear()
     before = pool.expert[0][:4].copy()
     pool.prefetch(0, np.array([10, 11, 12, 13], np.int64))
     assert np.array_equal(pool.expert[0][:4], before)  # demand slots untouched
-    assert pool.slot[0][13] >= 4  # (the 2-slot prefetch ring kept the newest; no demand slot was touched)
+    assert pool.slot[0][10] >= 4 and pool.slot[0][11] >= 4  # (the first K of the caller's ranking)
+    assert pool.slot[0][12] == -1 and pool.slot[0][13] == -1  # (the extra ids never packed)
+    assert pool.prefetched == 2 and len(pool.done) == 1 and len(pool.done[0][1]) == 2
+    assert len(set(pool.last[0][4:].tolist())) == 2  # (distinct LRU stamps, not the same clock)
+
+
+def test_prefetch_ranks_and_caps_l0_union() -> None:
+    """The L0 LUT begin prefetch ranks the token top-8 union by votes and caps it to K before the pool sees it."""
+    E, C, K, off = 16, 6, 2, 64
+    pool = Recorded(C=C, E=E, layers=(0,))
+    pool.prefetch_slots = 2
+    pool.demand_C = {0: 4}
+    pitch = 320
+    cp = {0: 1024}
+    dev = SimpleNamespace(act=np.zeros(off + 2 * 4 * 16 + 4 * COLS * pitch + 2048, np.uint8))
+    dev.view = lambda name: dev.act
+    dev.flush_lines = lambda name, offsets: None
+    cuts = P.Cuts(pool, dev, cp, pitch, 4, moe_in={0: (off, 16)}, prefetch=K)
+
+    def tag(tok: int) -> int:
+        return ((int(tok) * 2654435761) & 0xFFFFFFFF) >> 20 & 4095
+
+    cuts._l0_lut[tag(1)] = (1, np.array([10, 11, 12, 13], np.int64))
+    cuts._l0_lut[tag(2)] = (2, np.array([10, 11, 12, 14], np.int64))
+    cuts.tokens = [1, 2]
+    cuts.begin()
+    cuts._drain()
+    assert np.array_equal(cuts._predicted_ids[0], np.array([10, 11], np.int64))
+    assert pool.slot[0][10] >= 4 and pool.slot[0][11] >= 4
+    assert pool.slot[0][12] == -1 and pool.slot[0][13] == -1 and pool.slot[0][14] == -1
+
+
+def test_prefetch_skips_last_layer() -> None:
+    """The last MoE layer has no next layer in its step: no x read and no empty prediction job."""
+    E, C, off = 16, 8, 64
+    pool = Recorded(C=C, E=E, layers=(0, 3))
+    pitch = 320
+    cp = {0: 1024, 3: 1024 + 2 * COLS * pitch}
+    dev = SimpleNamespace(act=np.zeros(off + 2 * 4 * 16 + 4 * COLS * pitch + 2048, np.uint8))
+    dev.view = lambda name: dev.act
+    dev.flush_lines = lambda name, offsets: None
+    dev.fetch = lambda name, o, n: None
+    cuts = P.Cuts(pool, dev, cp, pitch, 4, moe_in={0: (off, 16), 3: (off, 16)}, prefetch=2)
+    cuts._schedule_prefetch(1)  # (the second and last MoE layer)
+    assert cuts._pf_fut == {} and pool.cut_pred_n == 0
 
 
 def test_prewarm_pinned_through_prefill_settle() -> None:

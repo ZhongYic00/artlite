@@ -357,8 +357,15 @@ class ExpertPool:
             slot, expert, last = self.slot[L], self.expert[L], self.last[L]
             C = self.demand_C[L]
             K = self.layer_C[L] - C
-            ids = np.unique(experts)
+            # (a lookahead covers at most its K slots: keep the caller's ranking, not every id in the union)
+            ids = np.asarray(experts, np.int64)
             ids = ids[(ids >= 0) & (ids < self.E)]
+            # (distinct ids in the caller's order: cap by its ranking before sorting for the packer)
+            _, first = np.unique(ids, return_index=True)
+            ids = ids[np.sort(first)]
+            if ids.size > K:
+                ids = ids[:K]
+            ids.sort()
             miss: list[tuple[int, int]] = []
             for e in ids:
                 e = int(e)
@@ -373,6 +380,8 @@ class ExpertPool:
                 old = int(expert[j])
                 if old >= 0:
                     slot[old] = -1
+                # (a clock per new expert: every slot in one lookahead must have a distinct LRU timestamp)
+                self.clock += 1
                 slot[e], expert[j], last[j] = j, e, self.clock
                 miss.append((e, j))
             self.prefetched += len(ids)
@@ -788,7 +797,12 @@ class Cuts:
                 e = self._l0_lut.get(((int(t) * 2654435761) & 0xFFFFFFFF) >> 20 & 4095)
                 if e is not None and e[0] == int(t):
                     hits.append(e[1])
-            ids = np.unique(np.concatenate(hits)) if hits else np.empty(0, np.int64)
+            if hits:
+                ids, votes = np.unique(np.concatenate(hits), return_counts=True)
+                # (the L0 union can be wider than K tokens × top-8: rank by votes, then id, and keep K)
+                ids = ids[np.lexsort((ids, -votes))][:self.prefetch]
+            else:
+                ids = np.empty(0, np.int64)
             if ids.size:
                 self._predicted_ids[L0] = ids.astype(np.int64)
                 if L0 not in self._jobs:
@@ -1097,7 +1111,9 @@ class Cuts:
         if not self.layers:
             return
         i = k % len(self.layers)
-        L_next = self.layers[(i + 1) % len(self.layers)]
+        if i + 1 >= len(self.layers):  # (no next MoE layer in this step: do not read x for an empty prediction)
+            return
+        L_next = self.layers[i + 1]
         if L_next in self._pf_fut:
             return
         t0 = time.perf_counter()
