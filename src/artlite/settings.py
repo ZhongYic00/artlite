@@ -229,6 +229,10 @@ LES_TRACE = _declare(
 LES_SERIAL = _declare(
     "LES_SERIAL", "flag", OFF, "diagnosis only: the LES decode's parts waited for one by one (``dispatch_wait`` after "
     "each: the trace's ``part_wait`` events name each part's own NPU time; not for timing)", _on_when_one)
+MOE_PREFETCH_DECOUPLE = _declare(
+    "MOE_PREFETCH_DECOUPLE", "flag", OFF, "the MoE decode's lookahead prefetch is best effort: a prefetch job that"
+    " has not started at the layer's cut is cancelled (not waited for); demand serves the layer (the prefetch hint"
+    " may be lost, never correctness)", _on_when_one)
 MOE_NATIVE_BATCH = _declare(
     "MOE_NATIVE_BATCH", "flag", ON, "the MoE sidecar's direct-to-slot reads go as one native ``_native.FileReads`` "
     "batch per pack (O_DIRECT straight into the aligned slot BO, one sfence); off: the Python thread pool of "

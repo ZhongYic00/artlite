@@ -128,6 +128,9 @@ class ExpertPool:
         self.cut_pred_queue_s = 0.0  # (the worker's start after the submit)
         self.cut_xread_s = 0.0  # (the router input read on the cut thread)
         self.demand_wait_s = 0.0  # (a prefetch job's wait for the demand's pack: ``_demand_active``)
+        self.prefetch_skipped = 0  # (``MOE_PREFETCH_DECOUPLE``: a not-yet-packing prefetch job dropped at a cut)
+        self._pf_state: dict[int, str] = {}  # (a prefetch job's phase per layer: packing; the cancel/start handshake)
+        self._pf_state_lock = threading.Lock()
         self.demand_C = {L: max(1, self.layer_C[L] - self.prefetch_slots) for L in self.layers}
         self.prewarm_pinned: set[int] = set()  # (layers whose prewarmed hot set stays pinned through prefill settle)
         self.ring = max(self.E - c for c in self.layer_C.values())  # (a ring half: the most experts a visit packs)
@@ -325,20 +328,28 @@ class ExpertPool:
         self.wn_s += time.perf_counter() - t0
         return self.wn_s
 
-    def prefetch(self, L: int, experts: np.ndarray) -> float:
+    def prefetch(self, L: int, experts: np.ndarray, cancel: Any = None) -> float:
         """Pack layer L's predicted experts (distinct ids) into its slots, as ``serve`` does for the demand but without
         counting as a use; a later demand that finds them resident does not pack them again. With ``prefetch_slots``
         K > 0 the predicted experts go only into the layer's K extra slots (C .. C+K-1), so a lookahead never evicts a
-        demand expert; the demand's ``serve`` sees them as residents."""
-        if len(experts) == 0:
+        demand expert; the demand's ``serve`` sees them as residents. ``cancel`` (``MOE_PREFETCH_DECOUPLE``): a
+        ``threading.Event``; a job still waiting for the demand's pack can be dropped before it changes the slot table."""
+        if len(experts) == 0 or (cancel is not None and cancel.is_set()):
             return 0.0
         if self._demand_active:  # (MobiInfer demand priority: background prefetch waits for the demand's pack)
             t_w = time.perf_counter()
             with self._demand_cond:
                 self._demand_waits += 1
-                while self._demand_active:
+                while self._demand_active and not (cancel is not None and cancel.is_set()):
                     self._demand_cond.wait()
+                if cancel is not None and cancel.is_set():
+                    return 0.0
             self.demand_wait_s += time.perf_counter() - t_w
+        if cancel is not None:
+            with self._pf_state_lock:
+                if cancel.is_set():
+                    return 0.0
+                self._pf_state[L] = "packing"
         experts = np.sort(np.asarray(experts, np.int64))  # (ascending: a layer's rows of a tensor read in file order)
         t0 = time.perf_counter()
         self.clock += 1
@@ -383,9 +394,9 @@ class ExpertPool:
             self.prefetch_s += self.pack(L, [(int(e), self.slot_at(L, int(s))) for e, s in miss[:m]], release=False)
         return time.perf_counter() - t0
 
-    def submit_prefetch(self, L: int, experts: np.ndarray) -> Future:
+    def submit_prefetch(self, L: int, experts: np.ndarray, cancel: Any = None) -> Future:
         """A prefetch job on the pool's worker (``settle`` waits for it)."""
-        return self._submit(self.prefetch, L, experts)
+        return self._submit(self.prefetch, L, experts, cancel)
 
     def prewarm(self, orders: dict[int, list[int]]) -> None:
         """Fill layer L's slots with its hot experts (a ranked list from a route trace: ``--moe-prewarm``), packing
@@ -703,6 +714,7 @@ class Cuts:
         self._jobs: dict[int, Future] = {}
         self._pf_exec: ThreadPoolExecutor | None = None  # (lookahead prediction/read on its own thread)
         self._pf_fut: dict[int, Future] = {}
+        self._pf_cancel: dict[int, Any] = {}  # (the per-target cancellation events of the decoupled prefetch)
         self._router_w: dict[int, np.ndarray] = {}
         self._prefetch_error: str | None = None
         self.layers = [L for L in cp if L in pool.first]
@@ -992,16 +1004,35 @@ class Cuts:
         fut = self._jobs.pop(L, None)
         if fut is not None:
             t0 = time.perf_counter()
-            try:
-                fut.result()
-            except (OSError, RuntimeError, ValueError, _native.Error) as e:  # (prefetch is a hint: demand serves again)
-                self._prefetch_error = f"{type(e).__name__}: {e}"
+            skipped = False
+            ev = self._pf_cancel.pop(L, None)
+            if settings.MOE_PREFETCH_DECOUPLE.get() and not fut.done():
+                # (a job still waiting for the demand's pack has not touched the slot table: drop it; one that is
+                # already packing must be waited for. The state lock orders this cancel with ``prefetch``'s check.)
+                with self.pool._pf_state_lock:
+                    packing = self.pool._pf_state.get(L) == "packing"
+                    if not packing and ev is not None:
+                        ev.set()
+                        fut.cancel()
+                        skipped = True
+                        self.pool._pf_state.pop(L, None)
+            if skipped:
+                with self.pool._pf_state_lock:
+                    self.pool._pf_state.pop(L, None)
+                self.pool.prefetch_skipped += 1
+            else:
+                try:
+                    fut.result()
+                except (OSError, RuntimeError, ValueError, _native.Error) as e:  # (prefetch is a hint: demand serves again)
+                    self._prefetch_error = f"{type(e).__name__}: {e}"
+                with self.pool._pf_state_lock:
+                    self.pool._pf_state.pop(L, None)
             dt = time.perf_counter() - t0
             self._wait_job_s += dt
             self._wait_nj += 1
             self.pool.cut_wait_job_s += dt
             self.pool.cut_wait_job_n += 1
-            self._les_event("wait_job", layer=L, s=dt)
+            self._les_event("wait_job", layer=L, s=dt, skipped=1 if skipped else 0)
 
     def _drain(self) -> None:
         for L in tuple(self._pf_fut):
@@ -1133,7 +1164,10 @@ class Cuts:
                     self.pool.willneed(t, arr)
                 except (OSError, RuntimeError, ValueError, _native.Error):
                     pass  # (a hint: a failure does not stop the demand, as ``_wait``'s)
-            self._jobs[t] = self.pool.submit_prefetch(t, arr)
+            ev = threading.Event() if settings.MOE_PREFETCH_DECOUPLE.get() else None
+            self._jobs[t] = self.pool.submit_prefetch(t, arr, ev)
+            if ev is not None:
+                self._pf_cancel[t] = ev
         wk = time.perf_counter() - self._pred_begin_s
         self._pred_work_s += wk
         self.pool.cut_pred_work_s += wk
