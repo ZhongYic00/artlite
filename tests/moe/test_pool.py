@@ -4,6 +4,7 @@
 ``route.packet_words`` builds, as the helper core writes them) and, with Qwen4's file, an expert packed into a slot and
 into the ring byte for byte the resident image's run."""
 
+import itertools
 import threading
 import time
 from types import SimpleNamespace
@@ -877,18 +878,42 @@ class Priced(Recorded):
 
 def test_note_step() -> None:
     """``ExpertPool.note_step`` keeps a per-S EWMA of a verify step's demand misses and of the pack seconds its wall
-    paid: ``step_pack(S)`` returns it for a measured S, the nearest measured one scaled by S for an unmeasured one, 0
+    paid (warm-up: 1 / n until ``STEP_EWMA``) and ``pack_per_miss`` the seconds a demand miss cost; ``step_pack(S)``
+    returns the measured EWMA of S, for an unmeasured S ``pack_per_miss`` times the misses' interpolated shape, 0
     before any step; ``stats`` reports it."""
     pool = Recorded(C=4, E=16)
     assert pool.step_pack(1) == 0.0 and pool.step_pack(4) == 0.0 and "step demand packs" not in pool.stats()
     pool.note_step(4, 5, 0.080)
     assert pool.step_pack(4) == pytest.approx(0.080) and pool.step_misses[4] == 5.0 and pool.step_count[4] == 1
+    assert pool.pack_per_miss == pytest.approx(0.080 / 5)
     pool.note_step(4, 1, 0.020)
-    assert pool.step_pack(4) == pytest.approx(0.8 * 0.080 + 0.2 * 0.020)
-    assert pool.step_misses[4] == pytest.approx(0.8 * 5 + 0.2 * 1) and pool.step_count[4] == 2
-    assert pool.step_pack(8) == pytest.approx(pool.step_pack(4) * 8 / 4)  # (an unmeasured S: the nearest scaled)
-    assert pool.step_pack(1) == pytest.approx(pool.step_pack(4) / 4)
-    assert "step demand packs" in pool.stats() and "S=4" in pool.stats()
+    assert pool.step_pack(4) == pytest.approx(0.5 * 0.080 + 0.5 * 0.020)  # (n=2: the warm-up's 0.5, not 0.2)
+    assert pool.step_misses[4] == pytest.approx(0.5 * 5 + 0.5 * 1) and pool.step_count[4] == 2
+    assert pool.pack_per_miss == pytest.approx(0.5 * 0.016 + 0.5 * 0.020)
+    assert pool.step_pack(8) == pytest.approx(pool.pack_per_miss * 3.0 * 8 / 4)  # (misses interpolated, then scaled)
+    assert pool.step_pack(1) == pytest.approx(pool.pack_per_miss * 3.0 / 4)
+    assert "step demand packs" in pool.stats() and "S=4" in pool.stats() and "ms a miss" in pool.stats()
+
+
+def test_step_pack_monotone() -> None:
+    """An unmeasured S is interpolated between its measured neighbours (``pack_per_miss`` times the misses' shape), and
+    ``step_pack`` is monotone non-decreasing in S: a measured pair of packs that falls (another state) is read as the
+    running maximum for the wider step."""
+    pool = Recorded(C=4, E=16)
+    pool.note_step(1, 1, 0.002)  # (2 ms a miss)
+    pool.note_step(4, 9, 0.018)
+    assert pool.pack_per_miss == pytest.approx(0.002)
+    P = [pool.step_pack(S) for S in range(1, 5)]
+    assert P[1] == pytest.approx(0.002 * (1 + (9 - 1) / 3))  # (the misses interpolated: 1 .. 9)
+    assert P[2] == pytest.approx(0.002 * (1 + (9 - 1) * 2 / 3))
+    assert P[0] == pytest.approx(0.002) and P[3] == pytest.approx(0.018)
+    assert all(b >= a for a, b in itertools.pairwise(P))
+    q = Recorded(C=4, E=16)
+    q.note_step(2, 3, 0.006)
+    q.note_step(3, 4, 0.004)  # (measured in another state: a fall)
+    Q = [q.step_pack(S) for S in range(1, 5)]
+    assert q.step_pack(3) == pytest.approx(q.step_pack(2))  # (the running maximum)
+    assert Q[4 - 1] >= Q[3 - 1] >= Q[2 - 1] >= Q[1 - 1] >= 0.0
 
 
 def test_cuts_note_step() -> None:

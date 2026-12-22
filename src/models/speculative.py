@@ -67,8 +67,9 @@ class SpeculativeMixin:
 
     @functools.cached_property
     def planner(self) -> Planner:
-        """(across the model's generations: its steps' times, the drafts' acceptance)"""
-        return Planner(self.STEP_COST, **self.PLANNER)
+        """(across the model's generations: its steps' times, the drafts' acceptance; an expert pool's demand packs
+        through ``_moe_pack``)"""
+        return Planner(self.STEP_COST, pack=self._moe_pack, **self.PLANNER)
 
     @property
     def _drafting(self) -> bool:
@@ -119,8 +120,8 @@ class SpeculativeMixin:
 
     def _moe_step_extra(self, S: int) -> float:
         """The seconds a draft that makes the verify step S + 1 tokens instead of S is expected to cost in an MoE
-        expert pool's demand packs (``_worth`` adds it to the clean step times); 0 without a pool."""
-        return self._moe_pack(S + 1) - self._moe_pack(S)
+        expert pool's demand packs (``_worth`` adds it to the clean step times); 0 without a pool, never negative."""
+        return max(0.0, self._moe_pack(S + 1) - self._moe_pack(S))
 
     def _worth(self, c: float, s: int, extra: float = 0.0) -> bool:
         """Whether a draft that the model keeps with probability c (its chain's: the drafter's probability of it and of

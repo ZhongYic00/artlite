@@ -34,7 +34,7 @@ step times' weight the rate of a drafter that gives a quarter more tokens per se
 two or three rounds that kept nothing, and stops of ``RETRY`` rounds cost Qwen3.6-35B-A3B and Occamy 5 - 13% of a
 generation."""
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 import numpy as np
 
@@ -130,8 +130,10 @@ class Planner:
     relative to one's until measured; ``ewma_rate``: ``EWMA_RATE``'s (a model whose drafter's edge is small, an MoE's
     whose slots are dear: a faster average stops it within a few rounds of a text it cannot guess)."""
 
-    def __init__(self, cost: tuple[float, ...], *, ewma_rate: float = EWMA_RATE):
+    def __init__(self, cost: tuple[float, ...], *, ewma_rate: float = EWMA_RATE,
+                 pack: Callable[[int], float] | None = None):
         self.cost, self.ewma_rate = cost, ewma_rate
+        self.pack = pack  # (a step's MoE expert pool demand packs per S seconds: ``SpeculativeMixin._moe_pack``)
         # (per span of positions, ``place``: the seconds of a step of S within a cache group, and those a step adds by
         # crossing a group, running averages)
         self._t: dict[int, list[float | None]] = {}
@@ -171,6 +173,11 @@ class Planner:
         """A step of S tokens' seconds at the round's position."""
         return self._within(S) + self.again * self.crossing[S - 1]
 
+    def _packed(self, S: int) -> float:
+        """A step of S tokens' seconds at the round's position with the pool's predicted demand packs (the ``pack``
+        callback, when given); ``step_time`` without one."""
+        return self.step_time(S) + (self.pack(S) if self.pack is not None else 0.0)
+
     def _within(self, S: int) -> float:
         """A step of S tokens' seconds within a cache group: measured in the round's span, else the prior ratio to the
         nearest S measured there; in a span of none, the nearest span's (relative units while none is)."""
@@ -202,18 +209,19 @@ class Planner:
     def choose(self, m: int, k: int, *, agree: int, drafter: bool) -> int | None:
         """The context drafts to take of k after a match of m tokens whose occurrences agree as ``agree``, or None:
         the drafter's (``drafter``: it can draft this round)."""
-        best_k, best = 0, 0.0
+        best_k, best, clean = 0, 0.0, 0.0
         for j in range(1, k + 1):
-            r = self.expected(m, j, agree) / self.step_time(j + 1)
+            e = self.expected(m, j, agree)
+            r = e / self._packed(j + 1)
             if r > best:
-                best_k, best = j, r
+                best_k, best, clean = j, r, e / self.step_time(j + 1)
         if drafter:
             b = _mtp_bucket(m)
             if self.mtp_rounds[b] < WARM or self.since_mtp[b] >= self.wait[b]:
                 return None
             rate = self.mtp_tokens[b] / self.mtp_s[b]
             pays = rate * self.step_time(1) >= 1
-            if pays and (m < DRAFTER_MATCH or MARGIN * rate >= best):
+            if pays and (m < DRAFTER_MATCH or MARGIN * rate >= clean):  # (the drafter's rate and ``clean``: both without packs)
                 self.lost[b] = False
                 return None
             if pays:  # (the context's drafts are worth more)
@@ -223,7 +231,7 @@ class Planner:
                 self.lost[b] = True
             self.since_mtp[b] += 1
         margin = 1 + (MARGIN - 1) * PRIOR_N / self.tried1[bucket(m), agree] if m else 1.0
-        return best_k if best >= margin / self.step_time(1) else 0
+        return best_k if best >= margin / self._packed(1) else 0
 
     def ran(self, S: int, seconds: float, pack_s: float = 0.0) -> None:
         """A step of S tokens took ``seconds``; ``pack_s``: the seconds its MoE expert pool's demand packs took

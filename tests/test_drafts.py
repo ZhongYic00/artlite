@@ -162,6 +162,27 @@ def test_planner_pack() -> None:
     assert q.step_time(1) == pytest.approx(0.100) and q.step_time(2) == pytest.approx(0.180)
 
 
+def test_planner_pack_choose() -> None:
+    """With a ``pack`` callback the context drafts' width and their margin against a step of one use the packed step
+    times (``ExpertPool.step_pack``): at high packs fewer context drafts are chosen; without the callback ``choose``
+    is unchanged."""
+    packs = {1: 0.0, 2: 0.050, 3: 0.090, 4: 0.130}
+    clean = Planner((1.0, 1.05, 1.1, 1.15))
+    packed = Planner((1.0, 1.05, 1.1, 1.15), pack=lambda S: packs.get(S, 0.0))
+    for p in (clean, packed):
+        for S, t in enumerate((0.100, 0.130, 0.150, 0.190), 1):
+            p.ran(S, t)
+    assert clean.choose(20, 3, agree=ONE, drafter=False) == 3
+    assert packed.choose(20, 3, agree=ONE, drafter=False) == 2
+    assert clean.choose(5, 3, agree=ONE, drafter=False) == 2
+    assert packed.choose(5, 3, agree=ONE, drafter=False) == 0  # (the packed best is under the margin's plain step)
+    plain = Planner((1.0, 1.05, 1.1, 1.15))
+    for S, t in enumerate((0.100, 0.130, 0.150, 0.190), 1):
+        plain.ran(S, t)
+    assert [plain.choose(m, 3, agree=ONE, drafter=False) for m in (1, 5, 20)] == \
+        [clean.choose(m, 3, agree=ONE, drafter=False) for m in (1, 5, 20)]
+
+
 def test_planner_crossing() -> None:
     """A step across a cache group measures the second pass, not S: S stays as cheap as it is (a first sample of a
     crossing kept for S would keep S from running again); the rule sees the pass where the position brings it."""
@@ -307,6 +328,10 @@ def test_moe_step_extra() -> None:
     # (small packs: the clean step times still pay for 2 drafts)
     cheap = _planner_model(_StepPool({1: 0.0, 2: 0.005, 3: 0.010, 4: 0.015}))
     assert cheap._width(chains) == 2
+    # (a pool whose packs fall from S to S + 1: the marginal is never negative)
+    odd = _planner_model(_StepPool({1: 0.030, 2: 0.060, 3: 0.038, 4: 0.050}))
+    assert [odd._moe_step_extra(s) >= 0.0 for s in range(1, 4)] == [True] * 3
+    assert odd._moe_step_extra(2) == 0.0
 
 
 def test_spec_options(tmp_path: object, monkeypatch: pytest.MonkeyPatch) -> None:

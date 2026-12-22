@@ -84,6 +84,21 @@ class _Visit:
     job: Future | None = None
 
 
+def _step_interp(table: dict[int, float], S: int) -> float:
+    """An S's value from a per-S EWMA table (``step_misses``, ``step_pack_s``): its own, else linear between the
+    measured neighbours (from the nearest one, scaled, at the ends)."""
+    if S in table:
+        return table[S]
+    ks = sorted(table)
+    lo = [k for k in ks if k < S]
+    hi = [k for k in ks if k > S]
+    if lo and hi:
+        a, b = lo[-1], hi[0]
+        return table[a] + (table[b] - table[a]) * (S - a) / (b - a)
+    x = lo[-1] if lo else hi[0]
+    return table[x] * S / x
+
+
 class ExpertPool:
     """The slots of a pooled image (``image.pool`` C per MoE layer) in its buffer ``out`` (uint8; ``base``: its device
     address): which expert each slot holds, an LRU clock per slot, the packs."""
@@ -140,6 +155,8 @@ class ExpertPool:
         self.step_misses: dict[int, float] = {}
         self.step_pack_s: dict[int, float] = {}
         self.step_count: dict[int, int] = {}
+        self.pack_per_miss = 0.0  # (seconds a demand miss cost: the EWMA of ``pack_s / misses`` for an unmeasured S)
+        self._pmp_n = 0
         self.ring = max(self.E - c for c in self.layer_C.values())  # (a ring half: the most experts a visit packs)
         self.first = {L: next(r for r in image.slabs if r.layer == L) for L in self.layers}  # (a layer's slab base)
         self.expert = {L: np.full(self.layer_C[L], -1, np.int64) for L in self.layers}  # (a slot's expert, -1: empty)
@@ -499,24 +516,37 @@ class ExpertPool:
 
     def note_step(self, S: int, misses: int, pack_s: float) -> None:
         """A decode step of S slots: its demand misses and the seconds of its demand packs that the step's wall paid
-        (``Cuts``: at the next ``begin``; LES' async pack: the wait, not the work overlapped with the resident pass).
-        The EWMAs (``step_misses``, ``step_pack_s``) are what the planner's ``_moe_step_extra`` reads."""
+        (``Cuts``: at the step's end; LES' async pack: the wait, not the work overlapped with the resident pass).
+        The EWMAs (``step_misses``, ``step_pack_s``; ``1 / n`` until ``STEP_EWMA``'s weight) are what the planner's
+        ``_moe_step_extra`` reads; ``pack_per_miss`` the seconds a demand miss cost (for an unmeasured S)."""
         n = self.step_count.get(S, 0) + 1
         self.step_count[S] = n
-        w = 1.0 if n == 1 else STEP_EWMA
+        w = 1.0 if n == 1 else max(STEP_EWMA, 1.0 / n)
         m = float(misses)
         self.step_misses[S] = m if n == 1 else (1.0 - w) * self.step_misses[S] + w * m
         self.step_pack_s[S] = pack_s if n == 1 else (1.0 - w) * self.step_pack_s[S] + w * pack_s
+        if m > 0:
+            self._pmp_n += 1
+            r = pack_s / m
+            wp = 1.0 if self._pmp_n == 1 else max(STEP_EWMA, 1.0 / self._pmp_n)
+            self.pack_per_miss = r if self._pmp_n == 1 else (1.0 - wp) * self.pack_per_miss + wp * r
 
     def step_pack(self, S: int) -> float:
-        """The seconds a verify step of S slots is expected to pay for its demand packs at the recent pool state: the
-        measured EWMA of S (an unmeasured S: the nearest measured one's, scaled by S). 0 before any ``note_step``."""
-        if S in self.step_pack_s:
-            return self.step_pack_s[S]
+        """The seconds a verify step of S slots is expected to pay for its demand packs at the recent pool state: its
+        measured EWMA; an unmeasured S: ``pack_per_miss`` times the misses' interpolated shape (else the packs
+        interpolated); and monotone non-decreasing in S (a wider step pays at least a narrower one's packs). 0 before
+        any ``note_step``."""
         if not self.step_pack_s:
             return 0.0
-        s = min(self.step_pack_s, key=lambda x: abs(x - S))
-        return self.step_pack_s[s] * S / s
+
+        def raw(k: int) -> float:
+            if k in self.step_pack_s:
+                return self.step_pack_s[k]
+            if self.pack_per_miss and self.step_misses:
+                return self.pack_per_miss * _step_interp(self.step_misses, k)
+            return _step_interp(self.step_pack_s, k)
+
+        return max(raw(k) for k in range(1, S + 1))
 
     # ------------------------------------------------------------------
     # The prefill: a chunk's experts through the ring
@@ -673,6 +703,8 @@ class ExpertPool:
             out += "; step demand packs " + ", ".join(
                 f"S={S}: {self.step_pack_s[S] * 1e3:.2f} ms ({self.step_misses[S]:.1f} misses, {self.step_count[S]} steps)"
                 for S in sorted(self.step_count))
+            if self.pack_per_miss:
+                out += f" ({self.pack_per_miss * 1e3:.3f} ms a miss)"
         if self.cut_wait_pf_n or self.cut_wait_job_n:
             out += (f"; cut waits: prediction {self.cut_wait_pf_n} x {self.cut_wait_pf_s / max(1, self.cut_wait_pf_n) * 1e3:.3f} ms"
                     f" ({self.cut_wait_pf_s:.2f} s), prefetch job {self.cut_wait_job_n} x "
