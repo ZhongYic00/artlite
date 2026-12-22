@@ -225,8 +225,10 @@ class Planner:
         margin = 1 + (MARGIN - 1) * PRIOR_N / self.tried1[bucket(m), agree] if m else 1.0
         return best_k if best >= margin / self.step_time(1) else 0
 
-    def ran(self, S: int, seconds: float) -> None:
-        """A step of S tokens took ``seconds``."""
+    def ran(self, S: int, seconds: float, pack_s: float = 0.0) -> None:
+        """A step of S tokens took ``seconds``; ``pack_s``: the seconds its MoE expert pool's demand packs took
+        (excluded here: ``SpeculativeMixin._moe_step_extra`` adds the pool's predicted packs back)."""
+        seconds = seconds - pack_s
         if self.crossing[S - 1]:
             if any(t is not None for t in self.t):
                 x = seconds - self._within(S)
@@ -248,8 +250,10 @@ class Planner:
         """A drafter's rounds' tokens per second (any match), None before ``WARM`` of them."""
         return self.rate_tokens / self.rate_s if self.rate_n >= WARM else None
 
-    def drafted(self, m: int, tokens: int, seconds: float) -> None:
-        """A drafter's round (the context matched m tokens) gave ``tokens`` in ``seconds`` (its drafts and the step)."""
+    def drafted(self, m: int, tokens: int, seconds: float, pack_s: float = 0.0) -> None:
+        """A drafter's round (the context matched m tokens) gave ``tokens`` in ``seconds`` (its drafts and the step);
+        ``pack_s``: the step's MoE expert pool's demand packs, not the round's (the rate excludes them)."""
+        seconds = seconds - pack_s
         w = 1.0 if not self.rate_n else EWMA
         self.rate_n += 1
         self.rate_tokens = (1 - w) * self.rate_tokens + w * tokens

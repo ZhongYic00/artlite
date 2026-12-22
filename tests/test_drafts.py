@@ -143,6 +143,25 @@ def test_planner_stop() -> None:
     assert q.choose(0, 0, agree=ONE, drafter=True) is None
 
 
+def test_planner_pack() -> None:
+    """A step's and a drafter's round's demand-pack seconds are excluded from the measured times (``ran``, ``drafted``):
+    the planner's ``step_time`` is the clean step time, its rate the round's own, and ``SpeculativeMixin._moe_step_extra``
+    adds the pool's predicted packs back."""
+    p = Planner((1.0, 1.05, 1.1, 1.15))
+    p.ran(1, 0.100, 0.030)  # (a step of one: 70 ms without its 30 ms of packs)
+    assert p.step_time(1) == pytest.approx(0.070)
+    p.ran(2, 0.200, pack_s=0.050)
+    assert p.step_time(2) == pytest.approx(0.150)
+    for _ in range(WARM):
+        p.drafted(0, 2, 0.320, pack_s=0.040)  # (a round: 280 ms without its packs)
+    assert p.rate() == pytest.approx(2 / 0.280)
+    assert p.mtp_tokens[0] / p.mtp_s[0] == pytest.approx(2 / 0.280)
+    q = Planner((1.0, 1.05))
+    q.ran(1, 0.100)
+    q.ran(2, 0.200, pack_s=0.020)
+    assert q.step_time(1) == pytest.approx(0.100) and q.step_time(2) == pytest.approx(0.180)
+
+
 def test_planner_crossing() -> None:
     """A step across a cache group measures the second pass, not S: S stays as cheap as it is (a first sample of a
     crossing kept for S would keep S from running again); the rule sees the pass where the position brings it."""
@@ -241,6 +260,53 @@ def test_generate_drafts() -> None:
     assert list(pen.generate(pen.first(P), -1, s, text[:P])) == out
     short = Text(text)
     assert list(short.generate(short.first(P), 7, GREEDY, text[:P])) == out[:7] and short.position <= P + 6
+
+
+class _StepPool:
+    """A stand-in expert pool for the planner: its predicted demand packs per step S (``ExpertPool.step_pack``)."""
+
+    def __init__(self, packs: dict[int, float]):
+        self.packs = packs
+
+    def step_pack(self, S: int) -> float:
+        return self.packs.get(S, 0.0)
+
+
+def _planner_model(pool: _StepPool | None) -> Text:
+    """The fake model of ``test_planner``'s times (steps of 0.100, 0.130, 0.150, 0.190 s; a drafter's 2 tokens in
+    0.200 s, 10 tokens/s), its overlay with ``pool``."""
+    m = Text([1])
+    m.overlay = SimpleNamespace(once_s=0.0, expert_pool=pool)
+    for S, t in enumerate((0.100, 0.130, 0.150, 0.190), 1):
+        m.planner.ran(S, t)
+    for _ in range(WARM):
+        m.planner.drafted(0, 2, 0.200)
+    return m
+
+
+def test_moe_step_extra() -> None:
+    """Without a pool the step times are the clean ones (``_moe_step_extra`` 0, the tests above stand). With a pool
+    the planner adds its predicted demand packs per extra slot to the marginal step times: ``_worth`` (``_keep``,
+    ``_more``) asks for a higher chain probability and ``_width`` verifies fewer block drafts."""
+    plain = _planner_model(None)
+    assert plain._moe_pack(1) == 0.0 and plain._moe_step_extra(1) == 0.0
+    assert plain._moe_step_time(2) == plain.planner.step_time(2)
+    # (the 2nd slot: 30 ms clean, +50 ms of packs; 10 tokens/s: 0.30 s of c without the pool, 0.80 s with it)
+    assert plain._worth(0.5, 1) and not plain._worth(0.2, 1)
+    pooled = _planner_model(_StepPool({1: 0.0, 2: 0.050, 3: 0.090, 4: 0.130}))
+    assert pooled._moe_step_extra(1) == pytest.approx(0.050)
+    assert pooled._moe_step_time(2) == pytest.approx(0.180)
+    assert not pooled._worth(0.5, 1) and pooled._worth(0.9, 1)
+    assert plain._keep(0.5, 1) and not pooled._keep(0.5, 1)
+    plain._row_time(0.010)
+    pooled._row_time(0.010)
+    assert plain._more(0.7, 0.9, 1) and not pooled._more(0.7, 0.9, 1)  # (the drafter's row step adds to the pack)
+    # (a block drafter's widths: 2 drafts without the pool, none with it at 10 tokens/s)
+    chains = (0.6, 0.4, 0.2)
+    assert plain._width(chains) == 2 and pooled._width(chains) == 0
+    # (small packs: the clean step times still pay for 2 drafts)
+    cheap = _planner_model(_StepPool({1: 0.0, 2: 0.005, 3: 0.010, 4: 0.015}))
+    assert cheap._width(chains) == 2
 
 
 def test_spec_options(tmp_path: object, monkeypatch: pytest.MonkeyPatch) -> None:

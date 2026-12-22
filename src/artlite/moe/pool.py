@@ -66,6 +66,8 @@ STAGE_BATCH = 16  # (a prefill visit's packs ahead in batches of 16 experts, 28 
 AHEAD_TOKENS = 320  # (a chunk of fewer valid tokens packs a visit's experts at its routing, only those it uses:
 # faster below ~320 tokens on Strix Halo, as a short chunk uses few experts that the slots do not hold)
 POLL_S = 2.0  # (a cut's wait for its packets at most: the driver's hang detection)
+STEP_EWMA = 0.2  # (``ExpertPool.note_step``: a step's demand misses and pack seconds, the EWMA's weight; fresher
+# than the planner's step times, whose EWMA is 0.05)
 
 
 @dataclass(slots=True)
@@ -133,6 +135,11 @@ class ExpertPool:
         self._pf_state_lock = threading.Lock()
         self.demand_C = {L: max(1, self.layer_C[L] - self.prefetch_slots) for L in self.layers}
         self.prewarm_pinned: set[int] = set()  # (layers whose prewarmed hot set stays pinned through prefill settle)
+        # (a decode step's S: its demand misses and the seconds its wall paid for their packs; ``note_step``'s EWMAs:
+        # the planner's ``SpeculativeMixin._moe_step_extra``)
+        self.step_misses: dict[int, float] = {}
+        self.step_pack_s: dict[int, float] = {}
+        self.step_count: dict[int, int] = {}
         self.ring = max(self.E - c for c in self.layer_C.values())  # (a ring half: the most experts a visit packs)
         self.first = {L: next(r for r in image.slabs if r.layer == L) for L in self.layers}  # (a layer's slab base)
         self.expert = {L: np.full(self.layer_C[L], -1, np.int64) for L in self.layers}  # (a slot's expert, -1: empty)
@@ -490,6 +497,27 @@ class ExpertPool:
                 self._demand_active -= 1
                 self._demand_cond.notify_all()
 
+    def note_step(self, S: int, misses: int, pack_s: float) -> None:
+        """A decode step of S slots: its demand misses and the seconds of its demand packs that the step's wall paid
+        (``Cuts``: at the next ``begin``; LES' async pack: the wait, not the work overlapped with the resident pass).
+        The EWMAs (``step_misses``, ``step_pack_s``) are what the planner's ``_moe_step_extra`` reads."""
+        n = self.step_count.get(S, 0) + 1
+        self.step_count[S] = n
+        w = 1.0 if n == 1 else STEP_EWMA
+        m = float(misses)
+        self.step_misses[S] = m if n == 1 else (1.0 - w) * self.step_misses[S] + w * m
+        self.step_pack_s[S] = pack_s if n == 1 else (1.0 - w) * self.step_pack_s[S] + w * pack_s
+
+    def step_pack(self, S: int) -> float:
+        """The seconds a verify step of S slots is expected to pay for its demand packs at the recent pool state: the
+        measured EWMA of S (an unmeasured S: the nearest measured one's, scaled by S). 0 before any ``note_step``."""
+        if S in self.step_pack_s:
+            return self.step_pack_s[S]
+        if not self.step_pack_s:
+            return 0.0
+        s = min(self.step_pack_s, key=lambda x: abs(x - S))
+        return self.step_pack_s[s] * S / s
+
     # ------------------------------------------------------------------
     # The prefill: a chunk's experts through the ring
     # ------------------------------------------------------------------
@@ -641,6 +669,10 @@ class ExpertPool:
             out += f"; momentum {self.momentum_applied} lookahead residuals"
         if self._demand_waits:
             out += f"; demand-priority waits {self._demand_waits}"
+        if self.step_count:
+            out += "; step demand packs " + ", ".join(
+                f"S={S}: {self.step_pack_s[S] * 1e3:.2f} ms ({self.step_misses[S]:.1f} misses, {self.step_count[S]} steps)"
+                for S in sorted(self.step_count))
         if self.cut_wait_pf_n or self.cut_wait_job_n:
             out += (f"; cut waits: prediction {self.cut_wait_pf_n} x {self.cut_wait_pf_s / max(1, self.cut_wait_pf_n) * 1e3:.3f} ms"
                     f" ({self.cut_wait_pf_s:.2f} s), prefetch job {self.cut_wait_job_n} x "
@@ -713,6 +745,10 @@ class Cuts:
         self._pf_steps = 0
         self._pf_paused = False
         self.S = 1
+        # (the last step's S and demand misses at its begin: ``_close_step`` notes them into ``ExpertPool.note_step``;
+        # ``_step_pack_s``: the seconds this step's wall has paid for its demand packs)
+        self._step: tuple[int, int] | None = None
+        self._step_pack_s = 0.0
         self._trace_path = trace
         self._predicted_ids: dict[int, np.ndarray] = {}
         self._pred_z: dict[int, np.ndarray] = {}  # (raw predicted router logits of the last lookahead per layer)
@@ -781,8 +817,11 @@ class Cuts:
                 pass
 
     def begin(self) -> None:
-        """Before a step: the prefill's last jobs done (``ExpertPool.settle``), every layer's probe words zeroed in
-        DDR."""
+        """Before a step: the last step's demand misses and pack seconds noted (``_close_step``), the prefill's last
+        jobs done (``ExpertPool.settle``), every layer's probe words zeroed in DDR."""
+        self._close_step()
+        self._step = (self.S, self.pool.misses)
+        self._step_pack_s = 0.0
         self._drain()
         self.pool.settle()
         if self._pack_fut is not None:  # (a routing cut's job left: the step ended at its last cut anyway)
@@ -808,6 +847,25 @@ class Cuts:
                 if L0 not in self._jobs:
                     self._jobs[L0] = self.pool.submit_prefetch(L0, ids.astype(np.int64))
 
+    def _close_step(self) -> None:
+        """Note the open step's stats (``ExpertPool.note_step``: its S, demand misses and the pack seconds its wall
+        paid) and close it."""
+        if self._step is not None:
+            S, misses0 = self._step
+            self.pool.note_step(S, self.pool.misses - misses0, self._step_pack_s)
+            self._step = None
+            self._step_pack_s = 0.0
+
+    def step_done(self) -> None:
+        """A step's cuts are done (``SpeculativeMixin.generate``, right after its ``_verify``): note its stats now so
+        the next round's planner reads them (``begin`` closes a step too, for one that ended without this)."""
+        self._close_step()
+
+    def step_pack(self) -> float:
+        """The demand pack seconds the current step's wall has paid so far (``SpeculativeMixin.generate``: excluded from
+        the planner's step and round times; the planner adds the pool's predicted packs back, ``_moe_step_extra``)."""
+        return self._step_pack_s
+
     def cut(self, k: int) -> None:
         """At cut k: layer ``layers[k]``'s packets once in DDR (polled), their experts resident, their addresses
         rewritten (and flushed). LES: cuts come in pairs per layer: the routing cut (``cut_les(L)``) and then the pack
@@ -831,7 +889,9 @@ class Cuts:
         except _native.Error as e:  # (never pushed: an address outside the image would fault or hang the dispatch)
             raise RuntimeError(f"layer {L}: {e}") from None
         self._schedule_prefetch(k)  # (start the prediction while the demand's misses pack)
+        d0 = pool.decode_s
         pool.served(L, n, m)
+        self._step_pack_s += pool.decode_s - d0
         # (adaptive lookahead: stop prefetching when the slots already hold the step's experts; resume on misses)
         hit = 1.0 - m / max(n, 1)
         self._pf_ema_hit = 0.8 * self._pf_ema_hit + 0.2 * hit
@@ -968,11 +1028,13 @@ class Cuts:
         if fut is not None:  # (the async job of the routing cut: waited for before the missing pass is dispatched)
             t0 = time.perf_counter()
             fut.result()
+            self._step_pack_s += time.perf_counter() - t0  # (the wait: what the step's wall paid; the work overlapped)
             self._les_event("pack_wait", layer=L, s=time.perf_counter() - t0)
             return
         if m:
             t0 = time.perf_counter()
             self.pool.demand_pack(L, self.pool.missed[:m])
+            self._step_pack_s += time.perf_counter() - t0  # (the sync pack on the step's thread: all in its wall)
             self._les_event("pack_sync", layer=L, s=time.perf_counter() - t0, m=int(m))
 
     def _les_event(self, event: str, **fields: Any) -> None:

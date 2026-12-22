@@ -5,6 +5,7 @@
 into the ring byte for byte the resident image's run."""
 
 import threading
+import time
 from types import SimpleNamespace
 
 import numpy as np
@@ -864,3 +865,97 @@ def test_wait_counters_in_stats() -> None:
     s = pool.stats()
     assert "cut waits: prediction 2 x 0.004 ms" in s or "cut waits: prediction 2 x" in s, s
     assert "prefetch job 4 x" in s and "pred jobs 4" in s, s
+
+
+class Priced(Recorded):
+    """A pool whose packs take 20 ms each (``decode_s``): ``Cuts``' step pack seconds."""
+
+    def pack(self, L: int, experts: list[tuple[int, int]], *, few: bool = True, release: bool = True) -> float:
+        super().pack(L, experts, few=few, release=release)
+        return 0.020
+
+
+def test_note_step() -> None:
+    """``ExpertPool.note_step`` keeps a per-S EWMA of a verify step's demand misses and of the pack seconds its wall
+    paid: ``step_pack(S)`` returns it for a measured S, the nearest measured one scaled by S for an unmeasured one, 0
+    before any step; ``stats`` reports it."""
+    pool = Recorded(C=4, E=16)
+    assert pool.step_pack(1) == 0.0 and pool.step_pack(4) == 0.0 and "step demand packs" not in pool.stats()
+    pool.note_step(4, 5, 0.080)
+    assert pool.step_pack(4) == pytest.approx(0.080) and pool.step_misses[4] == 5.0 and pool.step_count[4] == 1
+    pool.note_step(4, 1, 0.020)
+    assert pool.step_pack(4) == pytest.approx(0.8 * 0.080 + 0.2 * 0.020)
+    assert pool.step_misses[4] == pytest.approx(0.8 * 5 + 0.2 * 1) and pool.step_count[4] == 2
+    assert pool.step_pack(8) == pytest.approx(pool.step_pack(4) * 8 / 4)  # (an unmeasured S: the nearest scaled)
+    assert pool.step_pack(1) == pytest.approx(pool.step_pack(4) / 4)
+    assert "step demand packs" in pool.stats() and "S=4" in pool.stats()
+
+
+def test_cuts_note_step() -> None:
+    """The cuts' demand packs are the seconds a step's wall paid (``Cuts.step_pack``: the served packs of the cut);
+    the next ``begin`` notes the step's S, misses and pack seconds into the pool (``note_step``)."""
+    E, C = 64, 24
+    pool = Priced(C=C, E=E, layers=(0, 3))
+    pitch = 320
+    cp = {0: 1024, 3: 1024 + 2 * COLS * pitch}
+    dev = SimpleNamespace(act=np.zeros(4 * COLS * pitch + 1024, np.uint8))
+    dev.view = lambda name: dev.act
+    dev.flush_lines = lambda name, offsets: None
+    cuts = P.Cuts(pool, dev, cp, pitch, 4)
+    cuts.S = 2  # (a verify step of two slots)
+    words = dev.act.view(np.uint32)
+    U = [40, 3, 17, 60, 8, 21, 33, 50, 12]
+    items = [[(U[c], 0, 1)] for c in range(COLS)]
+    items[0].append((U[-1], 0, 0))
+    items[1].append((U[-1], 1, 1))
+    used = sorted({e for c in items for e, _, _ in c})
+
+    def write(L: int) -> None:
+        base = BASE + pool.first[L].offset
+        for c, p in enumerate(packets(items, base=base, slots=4)):
+            at = (cp[L] + c * pitch) // 4
+            words[at:at + len(p)] = p
+
+    cuts.begin()  # (snapshots S=2, pool.misses)
+    assert cuts.step_pack() == 0.0
+    write(0)
+    cuts.cut(0)
+    assert cuts.step_pack() == pytest.approx(0.020) and pool.step_count == {}
+    cuts.step_done()  # (the step's end: noted now)
+    assert pool.step_count == {2: 1} and pool.step_pack(2) == pytest.approx(0.020)
+    assert pool.step_misses[2] == len(used) and cuts.step_pack() == 0.0
+    cuts.begin()  # (the next step: no second note of the same step)
+    assert pool.step_count == {2: 1}
+
+
+def test_cuts_step_pack_les() -> None:
+    """A LES layer's pack seconds are the ones its wall pays: the sync ``demand_pack``'s seconds, or the async job's
+    wait (the pack itself overlapped the resident pass) — ``Cuts.step_pack`` sums them."""
+    E, C = 64, 24
+    pool = Recorded(C=C, E=E, layers=(0, 3))
+    pitch = 320
+    cp = {0: 1024, 3: 1024 + 2 * COLS * pitch}
+    dev = SimpleNamespace(act=np.zeros(4 * COLS * pitch + 1024, np.uint8))
+    dev.view = lambda name: dev.act
+    dev.flush_lines = lambda name, offsets: None
+    cuts = P.Cuts(pool, dev, cp, pitch, 4, les={0: 4096, 3: 8192}, a_chain=1)
+    cuts.S = 2
+    cuts.begin()
+    cuts.pack_les(0)  # (no misses: nothing packed)
+    assert cuts.step_pack() == 0.0
+    calls: list[int] = []
+
+    def slow(L: int, misses: np.ndarray) -> None:
+        calls.append(len(misses))
+        time.sleep(0.004)
+
+    pool.demand_pack = slow
+    cuts.les_m[0] = 1
+    cuts.pack_les(0)  # (a sync pack: ``demand_pack``'s seconds)
+    assert calls == [1] and cuts.step_pack() > 0.003
+    # (an async job: the wait, the pack's work on another thread)
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(1) as ex:
+        cuts._pack_fut = ex.submit(time.sleep, 0.005)
+        cuts.pack_les(0)
+    assert cuts._pack_fut is None and cuts.step_pack() > 0.007

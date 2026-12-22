@@ -106,17 +106,34 @@ class SpeculativeMixin:
         ov = self.overlay
         return tuple(ov.passes(self.position, S) > ov.passes(0, S) for S in range(1, self.DRAFTS + 2))
 
+    def _moe_pack(self, S: int) -> float:
+        """The seconds a verify step of S tokens is expected to pay for its MoE expert pool's demand packs
+        (``ExpertPool.step_pack``: an EWMA per S, fresher than ``Planner.step_time``'s); 0 without a pool."""
+        pool = getattr(self.overlay, "expert_pool", None)
+        return pool.step_pack(S) if pool is not None else 0.0
+
+    def _moe_step_time(self, S: int) -> float:
+        """``Planner.step_time`` (the measured step time, its demand packs excluded) plus the pool's predicted packs of
+        a step of S tokens."""
+        return self.planner.step_time(S) + self._moe_pack(S)
+
+    def _moe_step_extra(self, S: int) -> float:
+        """The seconds a draft that makes the verify step S + 1 tokens instead of S is expected to cost in an MoE
+        expert pool's demand packs (``_worth`` adds it to the clean step times); 0 without a pool."""
+        return self._moe_pack(S + 1) - self._moe_pack(S)
+
     def _worth(self, c: float, s: int, extra: float = 0.0) -> bool:
         """Whether a draft that the model keeps with probability c (its chain's: the drafter's probability of it and of
         the drafts before it) pays for a round's step of s + 1 tokens instead of s and ``extra`` seconds more (a drafter
         step to guess it): c tokens against what that time gives at the drafter's rounds' rate (``Planner.rate``;
         ``P_MIN`` until it is measured). A dense model's slots cost little: its chains go on while c is ~0.1 or more;
-        an MoE's slots route to more experts: ~0.4-0.5."""
+        an MoE's slots route to more experts: ~0.4-0.5. An expert pool's demand packs (``_moe_step_extra``: a fresher
+        per-S EWMA than the measured step times) count as the extra time too."""
         rate = self.planner.rate()
         if rate is None:
             return c >= self.P_MIN
         plan = self.planner
-        return c >= rate * (plan.step_time(s + 1) - plan.step_time(s) + extra)
+        return c >= rate * (plan.step_time(s + 1) - plan.step_time(s) + self._moe_step_extra(s) + extra)
 
     def _width(self, chains: Sequence[float]) -> int:
         """How many of a block drafter's drafts (their chains' probabilities) a round's step verifies: the n of most kept
@@ -127,11 +144,11 @@ class SpeculativeMixin:
         rate = self.planner.rate()
         if rate is None:
             return next((i for i, c in enumerate(chains) if c * self._kappa(i) < self.P_MIN), len(chains))
-        plan, best, top, gain = self.planner, 0, 0.0, 0.0
-        t1 = plan.step_time(1)
+        best, top, gain = 0, 0.0, 0.0
+        t1 = self._moe_step_time(1)
         for i, c in enumerate(chains):
             gain += c * self._kappa(i)
-            if (v := gain - rate * (plan.step_time(i + 2) - t1)) > top:
+            if (v := gain - rate * (self._moe_step_time(i + 2) - t1)) > top:
                 best, top = i + 1, v
         return best
 
@@ -291,6 +308,12 @@ class SpeculativeMixin:
                 t1, w1 = time.perf_counter(), _native.turn_waited()
                 raw = self._verify([*self.carry, token, *d], mtp)
                 t2, w2 = time.perf_counter(), _native.turn_waited()
+                # (an expert pool's demand packs that the step's wall paid: no step's or drafter's time for the planner;
+                # noted now, so the next round's drafts read this step's stats)
+                cuts = getattr(getattr(self.overlay, "dev", None), "cuts", None)
+                pack_s = cuts.step_pack() if cuts is not None else 0.0
+                if cuts is not None:
+                    cuts.step_done()
                 if offer is not None and len(raw) < c + 1 + len(d):  # (the drafts the step ran)
                     d = d[:len(raw) - c - 1]
                     f, more = f[:len(d)], more[:max(len(d) - len(f), 0)]
@@ -313,7 +336,7 @@ class SpeculativeMixin:
                 self.carry = tuple(new[:won])
                 once = self._overhead(t2 - t1 - (w2 - w1))  # (None: the step's time is no measure)
                 if once is not None:
-                    plan.ran(c + len(d) + 1 + len(sib or ()), t2 - t1 - (w2 - w1) - once)
+                    plan.ran(c + len(d) + 1 + len(sib or ()), t2 - t1 - (w2 - w1) - once, pack_s)
                 self.accepted += len(new) - 1
                 if f:
                     kept = len(new) - 1
@@ -326,7 +349,7 @@ class SpeculativeMixin:
                         self.accepted_ctx += max(kept - len(f), 0)
                 elif mtp:  # (the round's time less that work too: a transaction's first run is not the drafter's rate)
                     if once is not None:
-                        plan.drafted(m, len(new), t2 - t0 - (w2 - w0) - once - self._drafter_once())
+                        plan.drafted(m, len(new), t2 - t0 - (w2 - w0) - once - self._drafter_once(), pack_s)
                     self._calibrate(len(new) - 1)
                 elif d:
                     plan.accepted(m, len(d), len(new) - 1, agree=agree)
